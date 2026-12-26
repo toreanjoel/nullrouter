@@ -1,0 +1,50 @@
+[package]
+name = "nr"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+description = "A small terminal harness for models on your own hardware, with its own WireGuard tunnel"
+license = "MIT"
+publish = false
+
+[dependencies]
+# The WireGuard protocol, without its device or C bindings.
+boringtun = { version = "0.7.1", default-features = false }
+# TCP/IP inside the tunnel: no system VPN, no admin rights.
+smoltcp = { version = "0.12", default-features = false, features = [
+  "std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-reno", "socket-dns",
+  "dns-max-server-count-1", "iface-max-addr-count-1",
+] }
+serde_json = "1"
+# Tunnels locked with a password. These versions share boringtun's.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+base64 = "0.22"
+getrandom = "0.2"
+blake2 = { version = "0.10", default-features = false } # WireGuard's own hash: whom a first packet is for
+sha2 = { version = "0.10", default-features = false } # names of saved chats and images
+# Replies: markdown for the page and the terminal.
+pulldown-cmark = { version = "0.13", default-features = false }
+# The model's grep. The full regex crate is several times the size.
+regex-lite = "0.1"
+# Keys, mouse and screen on every system.
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste", "windows"] }
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+flate2 = "1" # packs the page; not in nr itself
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The password hash is slow by design, and minutes slow when not optimised.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

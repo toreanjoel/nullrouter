@@ -1,0 +1,16 @@
+/target
+/dist
+# nr's own state, when it is run from here: keys and chats
+nr.json*
+*.conf
+wg-keys/
+sessions/
+history
+nr.usage*
+/out/
+/relay.*
+/share.*
+/keys/
+/work/
+
+.DS_Store

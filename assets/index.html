@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0b0c">
+<title>nullrouter</title>
+<link rel="stylesheet" href="/code.css">
+<link rel="stylesheet" href="/page.css">
+</head>
+<body class="empty">
+<svg class="defs" aria-hidden="true">
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M2 12h3l2.5-6 4 13 3.5-10 2 3H22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4.5 20c1.2-3.6 4-5.4 7.5-5.4s6.3 1.8 7.5 5.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.8 5.2 3.8 8.5s-1.2 6.1-3.8 8.5c-2.6-2.4-3.8-5.2-3.8-8.5S9.4 5.9 12 3.5z" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="9" cy="10" r="1.6" fill="currentColor"/><path d="M4 17.5l5-4 3 2.5 4-4.5 4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" fill="currentColor"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
+
+<aside id="side" aria-label="Chats">
+  <div class="side-head">
+    <span class="side-title">Chats</span>
+    <button id="new" type="button" class="ghost"><svg><use href="#i-plus"/></svg>New chat</button>
+  </div>
+  <nav id="threads"></nav>
+  <div class="side-foot">
+    <button type="button" data-cmd="/tasks">Open tasks</button>
+    <button type="button" data-cmd="/usage">Usage</button>
+    <button type="button" data-cmd="/terse">Short replies<em id="terse"></em></button>
+    <button type="button" data-cmd="/model consult">Consult model</button>
+    <button type="button" data-cmd="/quit" class="danger">Stop nr</button>
+  </div>
+</aside>
+<div id="scrim"></div>
+
+<div id="login" hidden>
+  <form id="login-form">
+    <div class="hello"><svg><use href="#i-wave"/></svg></div>
+    <p class="big">Open the link from the terminal</p>
+    <p>Each link works once. The newest one is in the terminal where nr runs; open it, or paste it here.</p>
+    <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Link" aria-label="Link" required>
+    <button class="btn primary" type="submit">Open</button>
+    <p id="login-err" role="alert"></p>
+  </form>
+</div>
+
+<div id="pane">
+  <header id="bar">
+    <button id="menu" type="button" class="icon" aria-label="Show chats" aria-controls="side"><svg><use href="#i-menu"/></svg></button>
+    <span class="brand"><svg><use href="#i-wave"/></svg><span>nullrouter</span></span>
+    <span class="divider" aria-hidden="true"></span>
+    <span id="title"></span>
+    <span id="status" data-state="waiting"><span class="dot"></span><span class="label">Connecting</span></span>
+  </header>
+  <div id="scroll">
+    <main id="entries"></main>
+    <section id="empty">
+      <pre class="wordmark" aria-label="nullrouter">
+███╗   ██╗██╗   ██╗██╗     ██╗     ██████╗  ██████╗ ██╗   ██╗████████╗███████╗██████╗
+████╗  ██║██║   ██║██║     ██║     ██╔══██╗██╔═══██╗██║   ██║╚══██╔══╝██╔════╝██╔══██╗
+██╔██╗ ██║██║   ██║██║     ██║     ██████╔╝██║   ██║██║   ██║   ██║   █████╗  ██████╔╝
+██║╚██╗██║██║   ██║██║     ██║     ██╔══██╗██║   ██║██║   ██║   ██║   ██╔══╝  ██╔══██╗
+██║ ╚████║╚██████╔╝███████╗███████╗██║  ██║╚██████╔╝╚██████╔╝   ██║   ███████╗██║  ██║
+╚═╝  ╚═══╝ ╚═════╝ ╚══════╝╚══════╝╚═╝  ╚═╝ ╚═════╝  ╚═════╝    ╚═╝   ╚══════╝╚═╝  ╚═╝</pre>
+      <p class="wordmark-small" aria-hidden="true">nullrouter</p>
+      <p class="big">What are we working on?</p>
+      <p id="where"></p>
+    </section>
+  </div>
+  <footer id="dock">
+    <button id="latest" type="button" class="ghost" hidden><svg><use href="#i-down"/></svg>Latest</button>
+    <div id="err" role="alert" hidden></div>
+    <div id="prompt" hidden></div>
+    <form id="composer" autocomplete="off">
+      <div id="tray" hidden></div>
+      <textarea id="input" rows="2" placeholder="Ask nullrouter…" aria-label="Message"></textarea>
+      <div class="controls">
+        <button id="attach" type="button" class="pill icon-pill" title="Attach images (or paste or drop them)" aria-label="Attach images"><svg><use href="#i-image"/></svg></button>
+        <input id="files" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+        <div class="pills">
+          <button id="p-folder" type="button" class="pill" title="Work in another folder" hidden><svg><use href="#i-folder"/></svg><span></span></button>
+          <button id="p-model" type="button" class="pill" title="Switch model"><svg><use href="#i-chip"/></svg><span></span></button>
+          <button id="p-tunnel" type="button" class="pill" title="WireGuard tunnel" hidden><span></span></button>
+          <span id="s-used" class="stat" title="How full the model's context is"></span>
+          <span id="s-speed" class="stat"></span>
+        </div>
+        <button id="send" type="submit" aria-label="Send"><svg><use href="#i-send"/></svg></button>
+      </div>
+    </form>
+  </footer>
+</div>
+<script src="/page.js"></script>
+</body>
+</html>

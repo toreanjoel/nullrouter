@@ -1,0 +1,191 @@
+<p align="center">
+  <img src="docs/images/banner.png" alt="NullRouter: your own AI, from any laptop. One small file on a flash drive.">
+</p>
+
+<h3 align="center">
+  <a href="#get-started">Get started</a> &nbsp;·&nbsp;
+  <a href="docs/share.md">From anywhere</a> &nbsp;·&nbsp;
+  <a href="docs/drive.md">Flash drive</a> &nbsp;·&nbsp;
+  <a href="docs/guide.md">Guide</a>
+</h3>
+
+<p align="center">
+  <img src="docs/images/demo.gif" width="820" alt="nr asks for the tunnel password, writes a file after a yes, runs it after another, and answers">
+</p>
+
+# How it works
+
+<p align="center">
+  <img src="docs/images/how.png" alt="A flash drive with nr in any laptop, an encrypted WireGuard tunnel, and your own machine with the GPU at the other end">
+</p>
+
+Plug in, start `nr`, type your password. You're using **your own model on your own
+hardware**, from a laptop that has never seen either.
+
+| | |
+|---|---|
+| **One file** | Settings, keys and chats sit next to it on the drive |
+| **Its own tunnel** | WireGuard inside the program, for its traffic only |
+| **Asks first** | You see every change and command before it happens |
+| **Terminal or browser** | `/web` moves the same chat to a page |
+
+# Get started
+
+### 1. Build it
+
+You need [Rust](https://rustup.rs), the stable version.
+
+```sh
+git clone https://github.com/toreanjoel/nullrouter
+cd nullrouter
+cargo build --release
+```
+
+That makes one file, `target/release/nr`, for the machine you are on. Move it to your
+flash drive or a folder of its own: its settings, keys and chats go next to it.
+
+<details>
+<summary><b>For every system at once, on a Mac</b></summary>
+<br>
+
+```sh
+pip install ziglang cargo-zigbuild
+rustup target add aarch64-apple-darwin x86_64-apple-darwin \
+  aarch64-unknown-linux-musl x86_64-unknown-linux-musl \
+  aarch64-pc-windows-gnullvm x86_64-pc-windows-gnu
+./build.sh
+```
+
+You get six files in `dist/`, under 2 MB each:
+
+| | Apple silicon / ARM | Intel / AMD |
+|---|---|---|
+| **macOS** | `nr-darwin-arm64` | `nr-darwin-amd64` |
+| **Linux** | `nr-linux-arm64` | `nr-linux-amd64` |
+| **Windows** | `nr-windows-arm64.exe` | `nr-windows-amd64.exe` |
+
+</details>
+
+### 2. Start it
+
+```sh
+./nr
+```
+
+It finds Ollama, LM Studio or llama.cpp on the same machine, or asks where your model is,
+checks it, and remembers. Then try: `make hello.py and run it`
+
+# Use it from anywhere
+
+<p align="center">
+  <img src="docs/images/share.png" alt="Any laptop with a flash drive connects to a small server, and so does your machine with the model. The server passes the encrypted traffic on and can't read it.">
+</p>
+
+| | Where | Run | What happens |
+|---|---|---|---|
+| **1** | A small server (VPS) | `./nr relay` | It names the one port to open and prints a code |
+| **2** | The machine with the model | `./nr share` | Paste the code. It finds your model and makes a locked key |
+| **3** | Your flash drive | `./nr` | With the key next to it: type the password and chat |
+
+Nothing is opened on your router, and the server in the middle can't read a word.
+
+### [Step by step, with pictures →](docs/share.md)
+
+Have a WireGuard server already? [Use that instead](docs/tunnel.md).
+
+# In the browser too
+
+<p align="center">
+  <img src="docs/images/page.png" width="820" alt="The same chat as a page in the browser">
+</p>
+
+Type `/web`. The page is served by nr itself, to this device only.
+
+# More
+
+<details>
+<summary><b>All commands</b></summary>
+<br>
+
+| In the chat | |
+|---|---|
+| `/model [consult]` | switch the model, or the one it consults |
+| `/consult <question>` | ask the stronger model, with this chat as context |
+| `/folder [path]` | work in another folder; with no path, browse to one |
+| `/tasks` | open tasks in `.nr/tasks.md` |
+| `/terse` | short replies on or off |
+| `/usage` | calls and tokens per model |
+| `/sessions`, `/resume [id]` | saved chats of this folder, and loading one |
+| `/wg [up\|down]` | tunnel status, connect, disconnect |
+| `/wg use <file.conf>` | use this WireGuard config |
+| `/wg lock` | lock the tunnel with a password, or change it |
+| `/wg keys`, `/wg keys new <n>` | keys for several devices at once |
+| `/web` | go on with this chat in the browser |
+| `/clear`, `/quit`, `/help` | new chat, leave, this list |
+
+| Starting nr | |
+|---|---|
+| `-C <folder>` | the folder the model works in |
+| `-web`, `-port <n>` | start in the browser, on another port than 7117 |
+| `-plain` | one line at a time, no full-screen interface |
+| `-resume` | carry on the latest chat in this folder |
+| `-chat` | chat only: no file or command tools |
+| `-yes` | allow every change and command without asking |
+| `-setup`, `-wireguard` | run setup again, or only the tunnel's part |
+
+| On other machines | |
+|---|---|
+| `nr relay` | the way in, on a small server: `code`, `new-code`, `install`, `uninstall` |
+| `nr share` | the machine with the model: `key <name>`, `keys`, `remove <name>`, `model`, `relay`, `install`, `uninstall` |
+
+Enter sends, Alt+Enter adds a line, Esc or Ctrl-C stops a reply, and Ctrl-C at an
+empty prompt leaves.
+
+</details>
+
+<details>
+<summary><b>Is it safe?</b></summary>
+<br>
+
+- Changes and commands wait for your yes, unless you start with `-yes` or answer `a` (always).
+- The file tools can't leave the folder nr works in. **Commands can**: an approved
+  command runs as you, with everything you can reach. Read it before you say yes.
+- A key from `nr share` is locked with your password, reaches your model server and
+  nothing else, and stops working when you remove it.
+- `nr.json` can hold API keys, and the private key of a tunnel you set up yourself. Lock
+  that one with `/wg lock`; API keys stay readable to whoever holds the drive.
+- nr has no HTTPS. It connects to private addresses and through its tunnel, which
+  is encrypted, and refuses public addresses outside it.
+- The browser page answers on this device only, and each link to it works once.
+- The tunnel is [boringtun](https://github.com/cloudflare/boringtun), Cloudflare's
+  WireGuard. nr itself has had no security audit.
+
+</details>
+
+<details>
+<summary><b>Tests, and Android</b></summary>
+<br>
+
+`cargo test` runs the tests. They include a laptop, a relay and a model machine talking
+to each other over a network that loses packets.
+
+On Android, in [Termux](https://termux.dev), `pkg install rust` and
+`cargo build --release` may work, but that is untested.
+
+</details>
+
+<details>
+<summary><b>What it isn't</b></summary>
+<br>
+
+A replacement for the big coding agents. It has no repo map, language servers, MCP
+or automatic commits. It is for small and middle-sized jobs with your own models,
+from whatever machine is in front of you.
+
+</details>
+
+<br>
+
+<p align="center">
+  <a href="LICENSE">MIT license</a> &nbsp;·&nbsp; <a href="THIRD-PARTY-LICENSES.txt">Libraries inside</a>
+</p>
