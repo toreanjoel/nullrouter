@@ -5,6 +5,7 @@
 <h3 align="center">
   <a href="#get-started">Get started</a> &nbsp;·&nbsp;
   <a href="docs/share.md">From anywhere</a> &nbsp;·&nbsp;
+  <a href="#set-up-with-your-agent">Set up with your agent</a> &nbsp;·&nbsp;
   <a href="docs/drive.md">Flash drive</a> &nbsp;·&nbsp;
   <a href="docs/guide.md">Guide</a>
 </h3>
@@ -92,6 +93,20 @@ Nothing is opened on your router, and the server in the middle can't read a word
 ### [Step by step, with pictures →](docs/share.md)
 
 Have a WireGuard server already? [Use that instead](docs/tunnel.md).
+
+# Set up with your agent
+
+Paste this into Claude Code, Codex or any other coding agent:
+
+```
+Help me set up NullRouter: https://github.com/toreanjoel/nullrouter
+Clone it, read AGENTS.md, and follow it step by step.
+```
+
+It builds nr, sets up the server and tells you which port to open. You type the password
+yourself: the agent never needs it.
+
+### [The steps your agent follows →](AGENTS.md)
 
 # In the browser too
 
