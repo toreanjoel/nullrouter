@@ -35,6 +35,8 @@ hardware**, from a laptop that has never seen either.
 
 ### 1. Build it
 
+There are no ready-made downloads yet, so for now you build it from source. Releases are coming.
+
 You need [Rust](https://rustup.rs), the stable version.
 
 ```sh
