@@ -7,6 +7,7 @@ wg-keys/
 sessions/
 history
 nr.usage*
+nr.safe*
 /out/
 /relay.*
 /share.*

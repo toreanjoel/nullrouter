@@ -1,7 +1,8 @@
 //! What nr keeps next to itself: saved chats, in sessions, and the usage
-//! log, nr.usage.jsonl. Both are as the Go nr wrote them.
+//! log, nr.usage.jsonl. Inside the lock (safe) both are as the Go nr wrote
+//! them.
 
-use crate::{images::Image, llm::Message, util, wg};
+use crate::{images::Image, llm::Message, safe, util, wg};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -53,15 +54,15 @@ impl Chats {
         for i in msgs.iter().flat_map(|m| &m.images) {
             let Some(data) = &i.data else { continue };
             let path = self.image(&i.id);
-            if fs::metadata(&path).is_ok_and(|m| m.len() == data.len() as u64) {
+            if fs::metadata(&path).is_ok_and(|m| m.len() == safe::size(&path, data.len())) {
                 continue;
             }
             fs::create_dir_all(self.dir.join("images"))?;
-            util::write_private(&path, data)?;
+            safe::write(&path, data)?;
         }
         let v = json!({"workspace": folder.to_string_lossy(), "model": model, "started": util::rfc3339(util::now()),
             "messages": msgs.iter().map(Message::to_json).collect::<Value>()});
-        util::write_private(&self.file(id), v.to_string().as_bytes())
+        safe::write(&self.file(id), v.to_string().as_bytes())
     }
 
     fn image(&self, id: &str) -> PathBuf {
@@ -87,7 +88,7 @@ impl Chats {
         if id.contains(['/', '\\', ':']) || id.starts_with('.') {
             return Err(format!("no saved chat {id}"));
         }
-        let b = fs::read(self.file(id)).map_err(|e| format!("{id}: {e}"))?;
+        let b = safe::read(&self.file(id)).map_err(|e| format!("{id}: {e}"))?;
         serde_json::from_slice(&b).map_err(|e| format!("{id}: {e}"))
     }
 
@@ -95,7 +96,7 @@ impl Chats {
         let mut msgs = messages(&self.read(id)?);
         for i in msgs.iter_mut().flat_map(|m| &mut m.images) {
             // One that is gone stays without its bytes.
-            if let Some(whole) = fs::read(self.image(&i.id)).ok().and_then(|b| Image::new(&i.name, b).ok()) {
+            if let Some(whole) = safe::read(&self.image(&i.id)).ok().and_then(|b| Image::new(&i.name, b).ok()) {
                 *i = whole;
             }
         }
@@ -147,7 +148,7 @@ impl Usage {
     pub fn log(&self, role: &str, server: &str, model: &str, tokens: (u64, u64), took: Duration, ok: bool) {
         let v = json!({"at": util::rfc3339(util::now()), "role": role, "server": server, "model": model,
             "tokens_in": tokens.0, "tokens_out": tokens.1, "ms": took.as_millis() as u64, "ok": ok});
-        let _ = self.append(format!("{v}\n").as_bytes());
+        let _ = safe::line(&self.0, &v.to_string()).and_then(|l| self.append((l + "\n").as_bytes()));
     }
 
     /// Calls and tokens per model, busiest first. A line cut short, by a
@@ -155,7 +156,8 @@ impl Usage {
     pub fn summary(&self) -> io::Result<Vec<String>> {
         let mut sums: BTreeMap<String, [u64; 4]> = BTreeMap::new();
         for l in io::BufReader::new(fs::File::open(&self.0)?).split(b'\n') {
-            let Ok(v) = serde_json::from_slice::<Value>(&l?) else { continue };
+            let Some(l) = safe::read_line(&self.0, &l?) else { continue };
+            let Ok(v) = serde_json::from_slice::<Value>(&l) else { continue };
             let s = sums.entry(v["model"].as_str().unwrap_or("").into()).or_default();
             s[0] += 1;
             for (i, k) in ["tokens_in", "tokens_out", "ms"].iter().enumerate() {

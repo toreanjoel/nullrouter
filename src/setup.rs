@@ -6,7 +6,7 @@ use crate::{
     http,
     keys::{Manager, Unlock},
     llm::{Client, Error, Message, Opts, Reply},
-    stop,
+    safe, stop,
     ui::{ask, pick, secret, yes, Ui},
     util, wg,
 };
@@ -49,7 +49,7 @@ pub fn run(ui: &dyn Ui, mgr: &Manager) -> R<Config> {
     } else if let Some((w, src)) = wireguard(ui, None)? {
         mgr.remember(&w);
         mgr.up_with(&w, "setup").map_err(|e| format!("start WireGuard: {e}"))?;
-        protect(ui, &mut cfg, &w, src.as_deref())?;
+        protect(ui, mgr, &mut cfg, &w, src.as_deref())?;
         ui.say("  tunnel up; give the server's tunnel address next, e.g. 10.0.0.1:11434");
     }
     let found = running_here();
@@ -218,10 +218,11 @@ pub fn wireguard(ui: &dyn Ui, cur: Option<&WireGuard>) -> R<Option<(WireGuard, O
     Ok(Some((c, None)))
 }
 
-/// Asks for a password twice; None when the user gives up.
-pub fn new_password(ui: &dyn Ui) -> R<Option<String>> {
+/// Asks for a password twice; None when the user gives up, by Enter for
+/// what none says.
+pub fn new_password(ui: &dyn Ui, none: &str) -> R<Option<String>> {
     for _ in 0..3 {
-        let p = secret(ui, &format!("New password ({MIN_PASSWORD}+ characters; Enter to cancel)"))?;
+        let p = secret(ui, &format!("New password ({MIN_PASSWORD}+ characters; Enter {none})"))?;
         if p.is_empty() {
             return Ok(None);
         }
@@ -234,6 +235,69 @@ pub fn new_password(ui: &dyn Ui) -> R<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// Asks for the password of what nr keeps in dir, and opens it.
+pub fn open_safe(ui: &dyn Ui, dir: &Path) -> R<String> {
+    for left in (0..3).rev() {
+        let p = secret(ui, "Password")?;
+        if p.is_empty() {
+            return Err("the settings and chats here are locked: nr needs their password".into());
+        }
+        if safe::open(dir, &p)? {
+            lock_files(ui, dir);
+            return Ok(p);
+        }
+        if left > 0 {
+            ui.say("  wrong password");
+        }
+    }
+    Err("wrong password three times. A lost one can't be recovered: nr in a new folder starts afresh".into())
+}
+
+/// Locks what is still readable in dir, which is open, and says so.
+fn lock_files(ui: &dyn Ui, dir: &Path) {
+    let (n, wrong) = safe::lock_rest(dir);
+    if n > 0 {
+        ui.say(&format!("  {n} file{} from before locked too", if n == 1 { "" } else { "s" }));
+    }
+    wrong.iter().for_each(|e| ui.say(&format!("nr: {e}")));
+}
+
+/// Locks everything nr keeps next to itself with pass, or gives it that as
+/// another password.
+pub fn set_password(ui: &dyn Ui, mgr: &Manager, pass: &str) -> R<()> {
+    let dir = mgr.dir();
+    if safe::exists(dir) {
+        safe::change(dir, pass)?;
+    } else {
+        safe::create(dir, pass)?;
+    }
+    mgr.give(pass);
+    ui.say("✓ Locked: settings, chats and keys here open with this password only. A lost one can't be recovered.");
+    lock_files(ui, dir);
+    Ok(())
+}
+
+/// A first run with nothing locked yet: offers a password for all of it.
+pub fn first_password(ui: &dyn Ui, mgr: &Manager) -> R<()> {
+    ui.title("A password for what nr saves here");
+    ui.hint("It locks your settings, chats and keys, so that no one who finds this drive can read them.\nnr asks for it at each start.");
+    match new_password(ui, "for none")? {
+        Some(p) => set_password(ui, mgr, &p),
+        None => {
+            ui.say("  not locked; /lock does it later");
+            Ok(())
+        }
+    }
+}
+
+/// The password that opened the tunnel locks the rest too, if nothing does.
+pub fn lock_rest(ui: &dyn Ui, mgr: &Manager) {
+    let Some(p) = mgr.given().filter(|_| !safe::exists(mgr.dir())) else { return };
+    if let Err(e) = set_password(ui, mgr, &p) {
+        ui.say(&format!("nr: settings and chats are not locked: {e}"));
+    }
 }
 
 /// Asks for the tunnel's password, three times at most. An empty one skips
@@ -257,26 +321,29 @@ pub fn unlock(ui: &dyn Ui, mgr: &Manager, cfg: &Config) -> bool {
     false
 }
 
-/// Offers to lock tunnel w with a password. Locked, cfg keeps only the
-/// sealed copy, and the plain .conf at src can be deleted; else w goes in
-/// nr.json as it is.
-pub fn protect(ui: &dyn Ui, cfg: &mut Config, w: &WireGuard, src: Option<&str>) -> R<()> {
-    ui.say("The tunnel's private key lets anyone holding it into your network.");
-    if yes(ui, "Lock it with a password, asked at each start?", true)? {
-        if let Some(pass) = new_password(ui)? {
-            return seal_with(ui, cfg, w, &pass, src);
-        }
-        ui.say("  no password set; the key stays readable in nr.json");
-    }
+/// Puts tunnel w in cfg, which is locked with everything else once there is
+/// a password: offers one if not. The plain .conf at src can go then.
+pub fn protect(ui: &dyn Ui, mgr: &Manager, cfg: &mut Config, w: &WireGuard, src: Option<&str>) -> R<()> {
     (cfg.wireguard, cfg.wireguard_sealed, cfg.wireguard_conf) = (Some(w.clone()), String::new(), String::new());
+    if !safe::exists(mgr.dir()) {
+        ui.say("The tunnel's private key lets anyone holding it into your network.");
+        if yes(ui, "Lock it, and all else nr saves here, with a password asked at each start?", true)? {
+            match new_password(ui, "to cancel")? {
+                Some(p) => set_password(ui, mgr, &p)?,
+                None => ui.say("  no password set; the key stays readable in nr.json"),
+            }
+        }
+    }
+    if safe::exists(mgr.dir()) {
+        delete_plain(ui, src)?;
+    }
     Ok(())
 }
 
-pub fn seal_with(ui: &dyn Ui, cfg: &mut Config, w: &WireGuard, pass: &str, src: Option<&str>) -> R<()> {
-    (cfg.wireguard_sealed, cfg.wireguard, cfg.wireguard_conf) = (crate::keys::seal(w, pass)?, None, String::new());
-    ui.say("  locked: nr.json keeps only the encrypted tunnel. A lost password can't be recovered; set the tunnel up again.");
+/// Offers to delete the plain .conf of a tunnel that is locked now.
+pub fn delete_plain(ui: &dyn Ui, src: Option<&str>) -> R<()> {
     if let Some(src) = src.filter(|s| Path::new(s).is_file()) {
-        if yes(ui, &format!("Delete the plain copy {src}?"), true)? {
+        if yes(ui, &format!("The tunnel is locked now. Delete the plain copy {src}?"), true)? {
             match fs::remove_file(src) {
                 Ok(()) => ui.say("  deleted"),
                 Err(e) => ui.say(&format!("  could not delete it: {e}")),
@@ -287,12 +354,15 @@ pub fn seal_with(ui: &dyn Ui, cfg: &mut Config, w: &WireGuard, pass: &str, src: 
 }
 
 /// The one password all keys have: asked for when some are locked already,
-/// else chosen now.
+/// else the one everything here has, or chosen now.
 fn keys_password(ui: &dyn Ui, mgr: &Manager) -> R<Option<String>> {
     if mgr.keys().iter().any(|k| k.locked) {
         return Ok(Some(secret(ui, "Password of the keys already there")?).filter(|p| !p.is_empty()));
     }
-    new_password(ui)
+    match mgr.given() {
+        Some(p) => Ok(Some(p)),
+        None => new_password(ui, "to cancel"),
+    }
 }
 
 /// Shows the keys devices borrow, and offers to lock those that are not.

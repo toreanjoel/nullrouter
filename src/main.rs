@@ -15,6 +15,7 @@ mod net;
 mod pick;
 mod plain;
 mod relay;
+mod safe;
 mod service;
 mod setup;
 mod share;
@@ -169,7 +170,7 @@ fn serve(port: Option<u16>) -> Result<Server, String> {
 
 fn in_front_end(f: &Flags, dir: &std::path::Path, wg: Manager, mut page: Option<Server>) -> Result<(), String> {
     let hist = || History::load(dir.join("history"));
-    let plain = Arc::new(Plain::new(hist()));
+    let plain = Arc::new(Plain::new(History::default()));
     // The page asks everything the terminal would, setup included.
     let ui: Arc<dyn Ui> = match &page {
         Some(p) => Arc::new(p.clone()),
@@ -179,6 +180,7 @@ fn in_front_end(f: &Flags, dir: &std::path::Path, wg: Manager, mut page: Option<
         if page.is_none() {
             let end;
             if f.plain || !plain::terminal() {
+                plain.load_history(hist());
                 end = s.run();
                 plain.save_history();
             } else {
@@ -208,6 +210,10 @@ fn in_front_end(f: &Flags, dir: &std::path::Path, wg: Manager, mut page: Option<
 /// folder and the chat to carry on.
 fn start(f: &Flags, dir: &std::path::Path, wg: Manager, ui: Arc<dyn Ui>) -> Result<Session, String> {
     let cfg_path = dir.join(config::FILE);
+    let locked = safe::exists(dir);
+    if locked {
+        wg.give(&setup::open_safe(&*ui, dir)?);
+    }
     let (taken, wrong) = wg.adopt();
     if !taken.is_empty() {
         ui.say(&format!("Took the key {} (now in {}).", taken.join(", "), keys::DIR));
@@ -215,6 +221,13 @@ fn start(f: &Flags, dir: &std::path::Path, wg: Manager, ui: Arc<dyn Ui>) -> Resu
     wrong.iter().for_each(|e| ui.say(&format!("nr: {e}")));
     let have = Config::load(&cfg_path)?;
     let save = |c: &Config| c.save(&cfg_path).map(|_| ui.say(&format!("saved {}", util::short(&cfg_path))));
+    if let (true, Some(p)) = (locked, wg.given()) {
+        // The tunnel has the same password, as a rule: not asked for again.
+        let c = have.clone().unwrap_or_default();
+        if wg.locked(&c) {
+            wg.unlock(&c, &p);
+        }
+    }
     let cfg = match have {
         Some(mut c) if !f.setup => {
             if f.wireguard {
@@ -223,8 +236,12 @@ fn start(f: &Flags, dir: &std::path::Path, wg: Manager, ui: Arc<dyn Ui>) -> Resu
             }
             c
         }
-        _ => {
+        c => {
+            if !locked && !wg.locked(&c.unwrap_or_default()) {
+                setup::first_password(&*ui, &wg)?;
+            }
             let c = setup::run(&*ui, &wg)?;
+            setup::lock_rest(&*ui, &wg);
             save(&c)?;
             c
         }
@@ -261,6 +278,9 @@ fn start(f: &Flags, dir: &std::path::Path, wg: Manager, ui: Arc<dyn Ui>) -> Resu
             Err(e) => ui.say(&format!("nr: WireGuard not started ({e}); /wg up to retry")),
         }
     }
+    if !safe::exists(dir) && watch::on_another_drive(dir) {
+        ui.say("Chats and settings on this drive are not locked: whoever has it can read them. /lock sets a password.");
+    }
     if !f.chat {
         let cwd = util::cwd().map_err(|e| format!("the current folder: {e}"))?;
         let root = match &f.work {
@@ -287,7 +307,7 @@ fn start(f: &Flags, dir: &std::path::Path, wg: Manager, ui: Arc<dyn Ui>) -> Resu
 fn set_tunnel(cfg: &mut Config, wg: &Manager, ui: &dyn Ui) -> Result<(), String> {
     let locked = !cfg.wireguard_sealed.is_empty();
     if locked {
-        ui.say("The tunnel is locked with a password (change it with /wg lock); n here removes it.");
+        ui.say("The tunnel is locked with a password (change it with /lock); n here removes it.");
     }
     let cur = if locked { None } else { wg.source(cfg)? };
     let Some((w, src)) = setup::wireguard(ui, cur.as_ref().map(|c| &c.0))? else {
@@ -296,7 +316,7 @@ fn set_tunnel(cfg: &mut Config, wg: &Manager, ui: &dyn Ui) -> Result<(), String>
     };
     // The plain .conf it came from is offered for deletion once locked.
     let src = src.or_else(|| cur.map(|c| c.1).filter(|f| f != "nr.json"));
-    setup::protect(ui, cfg, &w, src.as_deref())?;
+    setup::protect(ui, wg, cfg, &w, src.as_deref())?;
     wg.remember(&w);
     Ok(())
 }

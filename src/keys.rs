@@ -51,6 +51,7 @@ struct Up {
 struct State {
     up: Option<Up>,
     pass: String,                // of the keys, once given
+    given: String,               // the password last given, for whatever it opened
     unlocked: Option<WireGuard>, // the sealed tunnel in nr.json, once its password was given
     why: String,                 // the tunnel went down by itself: why
 }
@@ -84,6 +85,20 @@ impl Manager {
 
     fn file(&self, name: &str) -> PathBuf {
         self.dir.join(DIR).join(name)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Keeps the password the drive was opened with.
+    pub fn give(&self, pass: &str) {
+        self.st.lock().unwrap().given = pass.into();
+    }
+
+    /// The password that opened the drive or the tunnel in this run.
+    pub fn given(&self) -> Option<String> {
+        Some(self.st.lock().unwrap().given.clone()).filter(|p| !p.is_empty())
     }
 
     pub fn keys(&self) -> Vec<Key> {
@@ -174,7 +189,8 @@ impl Manager {
         for k in self.keys().iter().filter(|k| k.locked).take(4) {
             match self.open_key(k, pass) {
                 Ok(_) => {
-                    self.st.lock().unwrap().pass = pass.into();
+                    let mut st = self.st.lock().unwrap();
+                    (st.pass, st.given) = (pass.into(), pass.into());
                     return Unlock::Yes;
                 }
                 Err(e) => r = r.or(Some(e)),
@@ -185,7 +201,8 @@ impl Manager {
         }
         match unseal(&cfg.wireguard_sealed, pass) {
             Ok(c) => {
-                self.st.lock().unwrap().unlocked = Some(c);
+                let mut st = self.st.lock().unwrap();
+                (st.unlocked, st.given) = (Some(c), pass.into());
                 Unlock::Yes
             }
             Err(e) => e,
@@ -251,6 +268,29 @@ impl Manager {
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Gives all keys another password, those without one included. Each is
+    /// opened before any is written.
+    pub fn relock(&self, pass: &str) -> Result<(), String> {
+        let old = self.st.lock().unwrap().pass.clone();
+        let mut all = vec![];
+        for k in self.keys() {
+            let c = self.open_key(&k, &old).map_err(|e| match e {
+                Unlock::WrongPassword => format!("key {} has another password; nothing changed", k.name),
+                e => e.text(),
+            })?;
+            all.push((k.name, seal(&c, pass)? + "\n"));
+        }
+        for (name, text) in &all {
+            let path = self.file(&format!("{name}.key"));
+            util::write_private(&path, text.as_bytes()).map_err(|e| format!("{DIR}/{name}.key: {e}"))?;
+            let _ = fs::remove_file(self.file(&format!("{name}.conf")));
+        }
+        if !all.is_empty() {
+            self.st.lock().unwrap().pass = pass.into();
+        }
+        Ok(())
     }
 
     /// Makes n keys to the same home as like, their addresses from first on.

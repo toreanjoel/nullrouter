@@ -580,3 +580,127 @@ fn a_key_from_nr_share_is_all_a_drive_needs() {
     let (none, wrong) = wg.adopt();
     assert!(none.is_empty() && wrong[0].contains("already"), "{wrong:?}");
 }
+
+/// Every file of nr's own below d that has one of words in it.
+fn readable(d: &std::path::Path, words: &[&str]) -> Vec<String> {
+    let mut found = vec![];
+    for e in fs::read_dir(d).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if p.file_name().unwrap() != "work" {
+                found.extend(readable(&p, words));
+            }
+            continue;
+        }
+        let b = fs::read(&p).unwrap();
+        let has = |w: &&&str| b.windows(w.len()).any(|x| x == w.as_bytes());
+        found.extend(words.iter().filter(has).map(|w| format!("{}: {w}", p.display())));
+    }
+    found
+}
+
+#[test]
+fn a_lost_drive_tells_nothing() {
+    let _g = alone();
+    let long = format!("{}the budget is 700\n", "a line of the log\n".repeat(900));
+    let f = fake(&["ok", r#"ping {}"#, r#"read_file {"path": "log.txt"}"#, "The answer is fortytwo.", "Again."]);
+    let (share, _) = crate::share::tests::shared("share-lost-drive", &f.url, "sk-rig");
+    let key = crate::share::tests::key(&share, "laptop");
+    let dir = fs::canonicalize(util::temp("lost-drive")).unwrap();
+    fs::write(dir.join("laptop.key"), crate::keys::seal(&key, "correct horse").unwrap()).unwrap();
+    let site = dir.join("work/site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("log.txt"), &long).unwrap();
+    let start = |answers: &[&str], resume: bool| {
+        crate::safe::close(&dir);
+        let ui = Script::new(answers);
+        let flags = crate::Flags { work: Some(site.clone()), resume, ..Default::default() };
+        let s = crate::start(&flags, &dir, Manager::new(&dir), ui.clone());
+        assert!(ui.answers.lock().unwrap().is_empty(), "not all was asked: {}", ui.text());
+        (s, ui)
+    };
+
+    // The first start asks for the tunnel's password, and that locks it all.
+    let (s, ui) = start(&["correct horse", "big", "32768"], false);
+    let mut s = s.unwrap_or_else(|e| panic!("{e}\n{}", ui.text()));
+    assert!(ui.text().contains("✓ Locked"), "{}", ui.text());
+    let gif = STANDARD.decode(images::GIF).unwrap();
+    s.send("where is the treasure", vec![images::Image::new("map.gif", gif.clone()).unwrap()]).unwrap();
+    let mut h = crate::plain::History::load(dir.join("history"));
+    h.push("where is the treasure");
+    h.save();
+    s.wg.down();
+    let id = s.id.clone();
+    for part in ["nr.json", "nr.safe", "history", "nr.usage.jsonl", "sessions/images", "out", "wg-keys/laptop.key"] {
+        assert!(dir.join(part).exists(), "{part} was not made");
+    }
+    let words = ["treasure", "fortytwo", "budget", "line of the log", "rig", "sk-", "big", "10.77", "map.gif", "GIF8", "worker", "correct", "log.txt"];
+    assert_eq!(readable(&dir, &words), [""; 0]);
+
+    // Without the password there is nothing; with it, all of it.
+    assert!(start(&["wrong", "wronger", "wrongest"], true).0.is_err_and(|e| e.contains("wrong password three times")));
+    assert!(start(&[""], true).0.is_err_and(|e| e.contains("needs their password")));
+    let (s, ui) = start(&["wrong", "correct horse"], true);
+    let mut s = s.unwrap_or_else(|e| panic!("{e}\n{}", ui.text()));
+    assert_eq!((s.id.as_str(), s.msgs[0].content.as_str(), s.msgs[0].images[0].data.as_deref()), (id.as_str(), "where is the treasure", Some(&gif)));
+    assert!(s.log.as_ref().unwrap().summary().unwrap()[0].contains("calls"));
+    let mut h = crate::plain::History::load(dir.join("history"));
+    let mut field = crate::plain::Field::default();
+    h.browse(&mut field, true);
+    assert_eq!(field.string(), "where is the treasure");
+    let out = fs::read_dir(dir.join("out")).unwrap().flatten().next().unwrap().path();
+    let grep = crate::llm::ToolCall { name: "grep".into(), args: json!({"pattern": "budget", "path": out}).to_string(), ..Default::default() };
+    assert!(s.space.as_ref().unwrap().call(&grep, &mut |_, _| false).contains("the budget is 700"));
+
+    // Another password, for the tunnel's key too, and what an older nr left.
+    fs::write(dir.join("sessions/old.json"), r#"{"messages": [{"role": "user", "content": "old treasure"}]}"#).unwrap();
+    s.ui = Script::new(&["/lock", "battery staple", "battery staple", "and now", "/quit"]);
+    assert_eq!(s.run(), End::Quit);
+    s.wg.down();
+    assert_eq!(readable(&dir, &words), [""; 0]);
+    let (s, ui) = start(&["correct horse", "battery staple"], true);
+    let s = s.unwrap_or_else(|e| panic!("{e}\n{}", ui.text()));
+    assert!(s.wg.tunnel().is_some() && s.msgs.last().unwrap().content == "Again.", "{}", ui.text());
+    assert_eq!(s.store.load("old").unwrap()[0].content, "old treasure");
+    s.wg.down();
+    crate::safe::close(&dir);
+}
+
+#[test]
+fn a_password_without_a_tunnel_and_an_older_drive() {
+    let _g = alone();
+    let f = fake(&["ok", r#"ping {}"#]);
+    let dir = fs::canonicalize(util::temp("own-password")).unwrap();
+    let flags = || crate::Flags { chat: true, ..Default::default() };
+    let host = f.url.trim_end_matches("/v1");
+    let ui = Script::new(&["short", "correct horse", "correct hose", "correct horse", "correct horse", "n", host, "sk-1", "rig", "big", "4096", "n"]);
+    let s = crate::start(&flags(), &dir, Manager::new(&dir), ui.clone()).unwrap_or_else(|e| panic!("{e}\n{}", ui.text()));
+    assert!(s.cfg.worker.id == "big" && readable(&dir, &["sk-1", "big"]).is_empty());
+
+    // Enter for none: all stays as it was before there was a lock.
+    let open = fs::canonicalize(util::temp("no-password")).unwrap();
+    let f = fake(&["ok", r#"ping {}"#]);
+    let ui = Script::new(&["", "n", f.url.trim_end_matches("/v1"), "sk-1", "rig", "big", "4096", "n"]);
+    let s = crate::start(&flags(), &open, Manager::new(&open), ui.clone()).unwrap_or_else(|e| panic!("{e}\n{}", ui.text()));
+    assert!(!open.join("nr.safe").exists() && readable(&open, &["sk-1"]).len() == 1);
+    s.log.as_ref().unwrap().log("worker", "rig", "big", (1, 2), Duration::from_millis(5), true);
+
+    // Such a drive with its tunnel locked, as an older nr left it: the
+    // tunnel's password locks the rest, and is asked for once from then on.
+    let mut cfg = Config::load(&open.join("nr.json")).unwrap().unwrap();
+    let (share, _) = crate::share::tests::shared("share-older-drive", &f.url, "");
+    cfg.wireguard_sealed = crate::keys::seal(&crate::share::tests::key(&share, "old"), "correct horse").unwrap();
+    cfg.save(&open.join("nr.json")).unwrap();
+    for (answers, says) in [(["correct horse"], "✓ Locked"), (["correct horse"], "WireGuard up")] {
+        crate::safe::close(&open);
+        let ui = Script::new(&answers);
+        let s = crate::start(&flags(), &open, Manager::new(&open), ui.clone()).unwrap_or_else(|e| panic!("{e}\n{}", ui.text()));
+        assert!(ui.text().contains(says) && s.wg.tunnel().is_some() && ui.answers.lock().unwrap().is_empty(), "{}", ui.text());
+        assert!(s.cfg.wireguard.is_some() && s.cfg.wireguard_sealed.is_empty());
+        assert!(s.log.as_ref().unwrap().summary().unwrap()[0].contains("1 calls"));
+        assert_eq!(readable(&open, &["sk-1", "rig", "nrv1$", "10.77", "tokens"]), [format!("{}: nrv1$", open.join("nr.safe").display())]);
+        s.wg.down();
+    }
+    crate::safe::close(&dir);
+    crate::safe::close(&open);
+}

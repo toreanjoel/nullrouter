@@ -1,9 +1,10 @@
 //! nr.json, next to the binary. Keys sit in it too, so it is written readable
-//! by its owner alone. It is the file the Go nr had.
+//! by its owner alone, and locked once there is a password (safe). Inside it
+//! is the file the Go nr had.
 
-use crate::util;
+use crate::safe;
 use serde_json::{json, Map, Value};
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 
 pub const FILE: &str = "nr.json";
 /// The context window assumed when none was given.
@@ -125,7 +126,7 @@ impl WireGuard {
 impl Config {
     /// None when there is no nr.json yet.
     pub fn load(path: &Path) -> Result<Option<Config>, String> {
-        let b = match fs::read(path) {
+        let b = match safe::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -167,7 +168,7 @@ impl Config {
             }
         }
         let text = format!("{:#}\n", Value::Object(m));
-        util::write_private(path, text.as_bytes()).map_err(|e| format!("config not saved: {e}"))
+        safe::write(path, text.as_bytes()).map_err(|e| format!("config not saved: {e}"))
     }
 
     pub fn server(&self, name: &str) -> Result<&Server, String> {
@@ -200,6 +201,8 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util;
+    use std::fs;
 
     #[test]
     fn what_is_saved_is_read_back() {

@@ -25,15 +25,22 @@ done"#;
 /// the same one there is nothing to pull out.
 #[cfg(unix)]
 pub fn start(exe: &Path) {
-    use std::{fs, os::unix::fs::MetadataExt, thread};
-    let dev = |p: &Path| fs::metadata(p).ok().map(|m| m.dev());
-    let home = crate::util::user_home().and_then(|h| dev(&h));
-    if home.is_none() || dev(exe) == home {
+    use std::thread;
+    if !on_another_drive(exe) {
         return;
     }
     if let Ok(mut c) = command(std::process::id(), exe).spawn() {
         thread::spawn(move || c.wait());
     }
+}
+
+/// Whether p is on another drive than the user's home.
+pub fn on_another_drive(p: &Path) -> bool {
+    #[cfg(unix)]
+    let drive = |p: &Path| std::fs::metadata(p).ok().map(|m| std::os::unix::fs::MetadataExt::dev(&m));
+    #[cfg(windows)]
+    let drive = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    crate::util::user_home().and_then(|h| drive(&h)).is_some_and(|h| drive(p) != Some(h))
 }
 
 #[cfg(unix)]
@@ -49,9 +56,7 @@ fn command(pid: u32, exe: &Path) -> std::process::Command {
 #[cfg(windows)]
 pub fn start(exe: &Path) {
     use std::{thread, time::Duration};
-    let drive = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
-    let Some(home) = crate::util::user_home() else { return };
-    if drive(exe) == drive(&home) {
+    if !on_another_drive(exe) {
         return;
     }
     let exe = exe.to_path_buf();

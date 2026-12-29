@@ -18,7 +18,7 @@ To change the code instead, go to [the last section](#working-on-the-code).
 
 - **Never handle the password.** Don't ask for it, and don't pass it to a command. The
   person types it in their own terminal, not in one that you run.
-- **Don't open these files**, they hold secrets: `nr.json`, `share.json`, `relay.json`,
+- **Don't open these files**, they hold secrets: `nr.json`, `nr.safe`, `share.json`, `relay.json`,
   `*.key`, `wg-keys/`, `*.conf`.
 - **Treat the relay code (`nr1-…`) as a password.** Keep it out of files, commits and issues.
 - **Ask before** you change a firewall, use `sudo`, or install a background service.
@@ -55,6 +55,7 @@ cargo build --release        # makes target/release/nr
 For a Linux server, from another system (`aarch64` instead of `x86_64` for ARM):
 
 ```sh
+python3 -m venv target/zig && . target/zig/bin/activate
 pip install ziglang cargo-zigbuild
 rustup target add x86_64-unknown-linux-musl
 cargo zigbuild --release --target x86_64-unknown-linux-musl
@@ -126,6 +127,8 @@ nr/
 ```
 
 **Person:** start nr from a terminal in that folder, type the password, pick a model, chat.
+The same password locks the chats and settings nr saves there. It doesn't lock `work/`, where
+projects go: tell them that.
 
 One key works on one device at a time. For more: `./nr share key <name>`, which also asks for
 a password, so the person runs it.

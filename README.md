@@ -27,6 +27,7 @@ hardware**, from a laptop that has never seen either.
 |---|---|
 | **One file** | Settings, keys and chats sit next to it on the drive |
 | **Its own tunnel** | WireGuard inside the program, for its traffic only |
+| **Locked** | Chats, settings and keys are encrypted with your password |
 | **Asks first** | You see every change and command before it happens |
 | **Terminal or browser** | `/web` moves the same chat to a page |
 
@@ -42,28 +43,40 @@ cd nullrouter
 cargo build --release
 ```
 
-That makes one file, `target/release/nr`, for the machine you are on. Move it to your
-flash drive or a folder of its own: its settings, keys and chats go next to it.
-
-<details>
-<summary><b>For every system at once, on a Mac</b></summary>
-<br>
+That makes one file for the machine you are on: `target/release/nr`, or `nr.exe` on
+Windows. Copy it to your flash drive or a folder of its own, as its settings, keys and
+chats go next to it:
 
 ```sh
-pip install ziglang cargo-zigbuild
-rustup target add aarch64-apple-darwin x86_64-apple-darwin \
+mkdir -p ~/nr && cp target/release/nr ~/nr/ && cd ~/nr
+```
+
+<details>
+<summary><b>For every system at once, and a third smaller</b></summary>
+<br>
+
+`build.sh` also builds Rust's own library, for size. On a Mac:
+
+```sh
+rustup toolchain install 1.85.1 --component rust-src
+rustup target add --toolchain 1.85.1 aarch64-apple-darwin x86_64-apple-darwin \
   aarch64-unknown-linux-musl x86_64-unknown-linux-musl \
   aarch64-pc-windows-gnullvm x86_64-pc-windows-gnu
+python3 -m venv target/zig && . target/zig/bin/activate
+pip install ziglang cargo-zigbuild
 ./build.sh
 ```
 
-You get six files in `dist/`, under 2 MB each:
+You get six files in `dist/`. **Each fits on a floppy disk**:
 
 | | Apple silicon / ARM | Intel / AMD |
 |---|---|---|
-| **macOS** | `nr-darwin-arm64` | `nr-darwin-amd64` |
-| **Linux** | `nr-linux-arm64` | `nr-linux-amd64` |
-| **Windows** | `nr-windows-arm64.exe` | `nr-windows-amd64.exe` |
+| **macOS** | `nr-darwin-arm64` 0.92 MB | `nr-darwin-amd64` 1.11 MB |
+| **Linux** | `nr-linux-arm64` 0.96 MB | `nr-linux-amd64` 1.18 MB |
+| **Windows** | `nr-windows-arm64.exe` 1.00 MB | `nr-windows-amd64.exe` 1.26 MB |
+
+Only one of them: `./build.sh dist darwin-arm64`. For a Mac file you don't need the
+`python3` and `pip` lines.
 
 </details>
 
@@ -73,7 +86,8 @@ You get six files in `dist/`, under 2 MB each:
 ./nr
 ```
 
-It finds Ollama, LM Studio or llama.cpp on the same machine, or asks where your model is,
+It asks for a password to lock what it saves; **there is no way back in without it**. Then
+it finds Ollama, LM Studio or llama.cpp on the same machine, or asks where your model is,
 checks it, and remembers. Then try: `make hello.py and run it`
 
 # Use it from anywhere
@@ -133,7 +147,7 @@ Type `/web`. The page is served by nr itself, to this device only.
 | `/sessions`, `/resume [id]` | saved chats of this folder, and loading one |
 | `/wg [up\|down]` | tunnel status, connect, disconnect |
 | `/wg use <file.conf>` | use this WireGuard config |
-| `/wg lock` | lock the tunnel with a password, or change it |
+| `/lock` | set the password for chats, settings and keys, or change it |
 | `/wg keys`, `/wg keys new <n>` | keys for several devices at once |
 | `/web` | go on with this chat in the browser |
 | `/clear`, `/quit`, `/help` | new chat, leave, this list |
@@ -167,8 +181,9 @@ empty prompt leaves.
   command runs as you, with everything you can reach. Read it before you say yes.
 - A key from `nr share` is locked with your password, reaches your model server and
   nothing else, and stops working when you remove it.
-- `nr.json` can hold API keys, and the private key of a tunnel you set up yourself. Lock
-  that one with `/wg lock`; API keys stay readable to whoever holds the drive.
+- **If you lose the drive**, your chats, images, settings and keys on it are encrypted
+  with your password. **The files in `work/` are not**: your projects have to stay
+  readable for the commands that use them. [More](docs/drive.md#if-you-lose-it)
 - nr has no HTTPS. It connects to private addresses and through its tunnel, which
   is encrypted, and refuses public addresses outside it.
 - The browser page answers on this device only, and each link to it works once.

@@ -6,14 +6,13 @@ use crate::{
     stop,
     text::{cell, fg, paint, row, wrap, Style, DIM, USER},
     ui::{Gone, Kind, Question, Ui},
-    util,
 };
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers as Mod},
     terminal,
 };
 use std::{
-    env, fs,
+    env,
     io::{self, BufRead, IsTerminal, Write},
     path::PathBuf,
     sync::{atomic::Ordering::SeqCst, Mutex},
@@ -155,7 +154,7 @@ pub struct History {
 
 impl History {
     pub fn load(path: PathBuf) -> History {
-        let items: Vec<String> = fs::read_to_string(&path).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
+        let items: Vec<String> = String::from_utf8_lossy(&crate::safe::read(&path).unwrap_or_default()).lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
         History { at: items.len(), items, draft: String::new(), path }
     }
 
@@ -185,7 +184,7 @@ impl History {
         let keep: Vec<&str> = self.items.iter().map(String::as_str).filter(|l| !l.contains('\n')).collect();
         if !keep.is_empty() {
             let text = keep[keep.len().saturating_sub(500)..].join("\n") + "\n";
-            let _ = util::write_private(&self.path, text.as_bytes());
+            let _ = crate::safe::write(&self.path, text.as_bytes());
         }
     }
 }
@@ -208,6 +207,11 @@ pub struct Plain {
 impl Plain {
     pub fn new(hist: History) -> Plain {
         Plain { keys: terminal(), hist: Mutex::new(hist), line: Mutex::new(false) }
+    }
+
+    /// The history is locked until the drive's password is given.
+    pub fn load_history(&self, h: History) {
+        *self.hist.lock().unwrap() = h;
     }
 
     pub fn save_history(&self) {
@@ -355,6 +359,8 @@ impl Ui for Plain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util;
+    use std::fs;
 
     fn press(f: &mut Field, m: Mod, c: KeyCode) {
         f.key(&KeyEvent::new(c, m));

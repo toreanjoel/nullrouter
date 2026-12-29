@@ -5,7 +5,7 @@
 
 use crate::{
     llm::{tool, ToolCall},
-    stop, util,
+    safe, stop, util,
 };
 use serde_json::{json, Value};
 use std::{
@@ -186,14 +186,22 @@ impl Workspace {
         let Some(first) = r.components().next() else { return false };
         let first = first.as_os_str().to_string_lossy().to_lowercase();
         matches!(first.as_str(), "sessions" | "wg-keys" | "history")
-            || ["nr.json", "nr.db", "nr.usage"].iter().any(|p| first.starts_with(p))
+            || ["nr.json", "nr.safe", "nr.db", "nr.usage"].iter().any(|p| first.starts_with(p))
             || first.ends_with(".conf")
     }
 
     fn load(&self, p: &str) -> Result<(PathBuf, Vec<u8>), String> {
         let path = self.path(p)?;
-        let b = fs::read(&path).map_err(|e| format!("{p}: {e}"))?;
+        let b = self.bytes(&path).map_err(|e| format!("{p}: {e}"))?;
         Ok((path, b))
+    }
+
+    /// Saved output may be locked; a project's files never are.
+    fn bytes(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if util::rel(&self.out_dir, path, cfg!(windows)).is_some() {
+            return safe::read(path);
+        }
+        fs::read(path)
     }
 
     fn read(&self, a: &Value) -> R {
@@ -261,7 +269,7 @@ impl Workspace {
         if !m.is_file() || m.len() > 64 << 20 {
             return Ok(());
         }
-        let Ok(b) = fs::read(p) else { return Ok(()) };
+        let Ok(b) = self.bytes(p) else { return Ok(()) };
         if binary(&b) {
             return Ok(());
         }
@@ -362,12 +370,12 @@ impl Workspace {
         }
         let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let file = self.out_dir.join(format!("{name}-{t}.txt"));
-        let saved = match fs::create_dir_all(&self.out_dir).and_then(|_| fs::write(&file, &out)) {
+        let saved = match fs::create_dir_all(&self.out_dir).and_then(|_| safe::write(&file, out.as_bytes())) {
             Ok(()) => file.display().to_string(),
             Err(_) => "(not saved)".into(),
         };
         format!(
-            "{}\n… {} characters cut; the whole output is in {saved}: grep it rather than run this again …\n{}",
+            "{}\n… {} characters cut; the whole output is in {saved}: use grep or read_file on it rather than run this again …\n{}",
             util::head(&out, LIMIT / 2),
             out.len() - LIMIT,
             util::tail(&out, LIMIT / 2).trim_start_matches('\n')
@@ -539,7 +547,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(8));
         let long = call(&w, "run", json!({"command": "seq 1 5000; echo é"}));
         assert!(long.len() < 8400 && long.contains("characters cut") && long.ends_with("5000\né\n"));
-        let saved = long.split("output is in ").nth(1).unwrap().split(": grep").next().unwrap();
+        let saved = long.split("output is in ").nth(1).unwrap().split(": use grep").next().unwrap();
         assert!(call(&w, "grep", json!({"pattern": "^2500$", "path": saved})).ends_with(": 2500"));
     }
 }

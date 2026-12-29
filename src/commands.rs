@@ -4,7 +4,7 @@ use crate::{
     chat::Session,
     config::Model,
     keys, llm, pick,
-    setup, stop,
+    safe, setup, stop,
     store, tasks,
     ui::{self, Gone, Kind, Question, Status},
     util,
@@ -21,7 +21,7 @@ const HELP: &str = r#"/model [consult]     switch the worker (or consult) model
 /wg [up|down]        tunnel status, connect or disconnect
 /wg use <file.conf>  use this WireGuard .conf (saved) and connect
 /wg keys             keys for several devices at once; /wg keys new <n> makes them
-/wg lock             lock the tunnel with a password, or change it
+/lock                a password for chats, settings and keys here, or another one
 <path to an image>   anywhere in a message (or drop the file): sends the image too
 /web                 go on with this chat in the browser
 /clear               start a new chat
@@ -126,6 +126,7 @@ impl Session {
             "/folder" => return self.change_folder(arg),
             "/consult" => return self.consult(arg),
             "/wg" => return self.wireguard(arg),
+            "/lock" => return self.lock(),
             "/sessions" => {
                 let l = self.store.chats(&self.folder(), 50);
                 let rows: Vec<String> = l.iter().map(|c| format!("{}  {}", c.id, c.title)).collect();
@@ -319,6 +320,8 @@ impl Session {
         if !self.unlocked() {
             return Err("the tunnel is still locked; servers outside it still work".into());
         }
+        setup::lock_rest(&*self.ui, &self.wg);
+        self.keep_tunnel()?;
         self.wg.up(&self.cfg, &|s| self.say(s))?;
         if let Some(t) = self.wg.tunnel() {
             t.wait_handshake(Duration::from_secs(3));
@@ -328,6 +331,38 @@ impl Session {
             self.say(format!("Your key is for a model server that is new here, added as {name}: /model picks one of its models."));
         }
         Ok(())
+    }
+
+    /// Once nr.json is locked as a whole, the tunnel in it needs no lock of
+    /// its own.
+    fn keep_tunnel(&mut self) -> R<()> {
+        if !safe::is_open(self.wg.dir()) || self.cfg.wireguard_sealed.is_empty() || self.wg.locked(&self.cfg) || !self.wg.keys().is_empty() {
+            return Ok(());
+        }
+        if let Some((c, _)) = self.wg.source(&self.cfg)? {
+            (self.cfg.wireguard, self.cfg.wireguard_sealed) = (Some(c), String::new());
+            self.save_config()?;
+        }
+        Ok(())
+    }
+
+    /// /lock: one password for all nr keeps here, or another one.
+    fn lock(&mut self) -> R<()> {
+        if !self.unlocked() {
+            return Err("the tunnel has a password already, which is needed first".into());
+        }
+        let pass = setup::new_password(&*self.ui, "to cancel")?.ok_or("nothing changed")?;
+        self.wg.relock(&pass)?;
+        setup::set_password(&*self.ui, &self.wg, &pass)?;
+        self.keep_tunnel()?;
+        // A tunnel in a plain .conf goes in with the rest.
+        if self.wg.keys().is_empty() {
+            if let Some((c, from)) = self.wg.source(&self.cfg)?.filter(|(_, from)| !from.starts_with("nr.json")) {
+                (self.cfg.wireguard, self.cfg.wireguard_conf) = (Some(c), String::new());
+                setup::delete_plain(&*self.ui, Some(&from))?;
+            }
+        }
+        self.save_config()
     }
 
     fn wireguard(&mut self, arg: &str) -> R<()> {
@@ -341,14 +376,7 @@ impl Session {
             "up" | "connect" => self.tunnel_up()?,
             "down" | "disconnect" => self.wg.down(),
             "use" => self.use_conf(rest)?,
-            "lock" => {
-                let (c, from) = self.wg.source(&self.cfg)?.ok_or("no tunnel to lock")?;
-                let pass = setup::new_password(&*self.ui)?.ok_or("not locked")?;
-                let src = Some(from.as_str()).filter(|f| !f.starts_with("nr.json"));
-                setup::seal_with(&*self.ui, &mut self.cfg, &c, &pass, src)?;
-                self.wg.remember(&c);
-                self.save_config()?;
-            }
+            "lock" => return self.lock(),
             "keys" => return self.device_keys(rest),
             _ => return Err("usage: /wg [up|down|lock|use <file.conf>|keys [new <how many>]]".into()),
         }
@@ -364,12 +392,12 @@ impl Session {
             return Err(format!("nr borrows a key from {} while there are any: put the .conf there, or move those away first", keys::DIR));
         }
         let c = self.wg.read_conf(path)?;
-        if self.cfg.wireguard_sealed.is_empty() {
+        if self.cfg.wireguard_sealed.is_empty() && !safe::exists(self.wg.dir()) {
             self.cfg.wireguard_conf = path.into();
         } else {
-            // The tunnel is locked with a password: lock this one too.
+            // Things are locked with a password here: this tunnel too.
             let src = self.wg.path(path).display().to_string();
-            setup::protect(&*self.ui, &mut self.cfg, &c, Some(&src))?;
+            setup::protect(&*self.ui, &self.wg, &mut self.cfg, &c, Some(&src))?;
             self.wg.remember(&c);
         }
         self.tunnel_up()?;

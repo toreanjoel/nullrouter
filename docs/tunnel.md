@@ -99,13 +99,12 @@ Then give nr the model server's address *inside* the tunnel: `10.0.0.1:8080`.
 The private key lets whoever has it into your network. Lock it with a password:
 
 ```
-/wg lock
+/lock
 ```
 
-nr keeps only the encrypted tunnel (Argon2id and XChaCha20-Poly1305), offers to
-delete the plain `.conf`, and asks for the password at each start. Enter on its own
-starts without the tunnel. A lost password can't be recovered: set the tunnel up
-again with a new key, and remove the old `[Peer]` at home.
+It locks your chats and settings too. nr offers to delete the plain `.conf`, and asks for
+the password at each start. A lost password can't be recovered: start again in a new
+folder with a new key, and remove the old `[Peer]` at home.
 
 ## Several devices at once
 

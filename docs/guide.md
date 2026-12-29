@@ -55,11 +55,14 @@ All next to the binary, or in the folder named by `NR_HOME`:
 
 | | |
 |---|---|
+| `nr.safe` | the key to the files below, sealed with your password. Without it they can't be read |
 | `nr.json` | servers, models, the tunnel. Holds keys: don't share it |
 | `wg.conf`, `wg-keys/` | tunnels, see [The tunnel](tunnel.md) |
 | `sessions/` | chats and their images |
 | `history` | messages you typed, for the arrow keys |
 | `nr.usage.jsonl` | a line per model call, for `/usage` |
 | `out/`, `work/` | long output, and your projects |
+
+All but `work/` is locked once you set a password: see [If you lose it](drive.md#if-you-lose-it).
 
 To remove nr, delete its folder.

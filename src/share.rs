@@ -385,7 +385,7 @@ fn make_keys(ui: &dyn Ui, dir: &Path, s: &mut Share, names: &[&str], to: Option<
         Some(t) => t.to_path_buf(),
         None => dir.join(KEYS),
     };
-    let pass = if conf { None } else { Some(setup::new_password(ui)?.ok_or("no password, so no key")?) };
+    let pass = if conf { None } else { Some(setup::new_password(ui, "to cancel")?.ok_or("no password, so no key")?) };
     let mut files = vec![];
     let r = (|| {
         fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", util::short(&folder)))?;
@@ -614,7 +614,7 @@ fn send_all(c: &Conn, mut b: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether text is a key made by nr share or /wg lock.
+/// Whether text is a key made by nr share, or here by /wg keys.
 pub fn is_key(text: &str) -> bool {
     text.starts_with(vault::PREFIX)
 }
