@@ -200,7 +200,7 @@ empty prompt leaves.
 to each other over a network that loses packets.
 
 On Android, in [Termux](https://termux.dev), `pkg install rust` and
-`cargo build --release` may work, but that is untested.
+`cargo build --release`. I'm still experimenting with this one.
 
 </details>
 
