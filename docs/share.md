@@ -45,9 +45,10 @@ own, on its website, next to any on the server. Allow **inbound UDP, port 51820,
 | **Google Cloud** | VPC network → Firewall → Create firewall rule → Ingress, UDP |
 | **Azure** | The virtual machine → Networking → Inbound port rule → UDP |
 | **Oracle Cloud** | Virtual cloud network → Security list → Ingress rule → UDP, *destination* port 51820. Its Ubuntu images also block it on the server: `sudo iptables -I INPUT -p udp --dport 51820 -j ACCEPT && sudo netfilter-persistent save` |
-| **Hetzner, DigitalOcean, Vultr, Linode** | Open already, unless you put a cloud firewall on the server |
+| **Hetzner, DigitalOcean, Linode** | Open already, unless you put a cloud firewall on the server |
+| **Vultr** | Its Ubuntu images can have `ufw` on: `sudo ufw allow 51820/udp`. If you use a Vultr firewall group, open it there too |
 
-If the server runs `ufw`: `sudo ufw allow 51820/udp`
+On any server, `sudo ufw status` shows whether `ufw` is on. If it is: `sudo ufw allow 51820/udp`
 
 </details>
 
