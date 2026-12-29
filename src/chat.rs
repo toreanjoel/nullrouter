@@ -15,7 +15,13 @@ use crate::{
     util,
 };
 use serde_json::{json, Value};
-use std::{cell::Cell, path::PathBuf, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// Said with every message, so it holds deep into a long chat.
 const TERSE: &str = "Reply in at most three short lines: the result; add one line on work still left \
@@ -52,6 +58,27 @@ const EXPLORE_STEPS: usize = 15;
 /// How often the model may ask for advice per message.
 const MAX_CONSULTS: usize = 2;
 
+/// Between two tries to reach a server that was lost: at first, and at most.
+const PAUSE: Duration = Duration::from_secs(1);
+const MOST_PAUSE: Duration = Duration::from_secs(30);
+/// The most one try may take. The tunnel alone takes 20 seconds to say why
+/// nothing answers.
+const TRY: Duration = Duration::from_secs(30);
+
+/// What is known of the connections to the model servers. One that worked
+/// and is lost is waited for; one that never did is an error to see at once.
+pub struct Link {
+    worked: RefCell<BTreeMap<String, bool>>, // servers that answered; true: through the tunnel
+    waited: Cell<Duration>,                  // for a lost one, since a call last went well
+    pub most: Duration,
+}
+
+impl Default for Link {
+    fn default() -> Link {
+        Link { worked: RefCell::default(), waited: Cell::default(), most: Duration::from_secs(600) }
+    }
+}
+
 pub struct Session {
     pub ui: Arc<dyn Ui>,
     pub cfg: Config,
@@ -68,6 +95,7 @@ pub struct Session {
     pub last_in: u64,       // prompt tokens of the latest call, as the server said
     pub consults: usize,    // for this message
     pub blind: Option<Model>, // the worker, once it refused images: they go as notes
+    pub link: Link,
 }
 
 type R<T> = Result<T, String>;
@@ -87,26 +115,69 @@ impl Session {
         self.space.as_ref().map(|s| s.root.clone()).unwrap_or_default()
     }
 
-    /// One model call, logged. show streams its text to the user; helpers,
-    /// summaries and shortening run quietly. What came before an error is in
-    /// the reply.
+    /// One model call. show streams its text to the user; helpers and
+    /// summaries run quietly. When the connection is lost it waits for it, and
+    /// makes the same call again from the start: nothing of a reply that was
+    /// cut off is used. What was read before an error is in the reply.
     fn call(&self, role: &str, m: &Model, msgs: &[Message], o: &Opts, show: bool) -> (Reply, Result<(), llm::Error>) {
+        let mut read = String::new(); // of the latest reply that was cut off
+        let mut pause = PAUSE;
+        loop {
+            let (r, res) = self.once(role, m, msgs, o, show);
+            let Err(mut e) = res else {
+                self.link.waited.set(Duration::ZERO);
+                if show {
+                    self.ui.reply_end(&r.text);
+                    self.ui.stats(Stats { used: r.tokens_in + r.tokens_out, window: m.window(), speed: r.speed() });
+                }
+                return (r, Ok(()));
+            };
+            if !r.text.trim().is_empty() {
+                read = r.text;
+            }
+            if self.is_lost(m, &e) {
+                if show {
+                    self.ui.reply_end(""); // it comes again
+                }
+                self.say("  connection lost, waiting...");
+                if let llm::Error::Unreachable(why) = &e {
+                    self.say(format!("  ({why})"));
+                }
+                match self.wait_for(m, e, &mut pause) {
+                    Ok(()) => {
+                        self.say("  back, carrying on");
+                        continue;
+                    }
+                    Err(last) => e = last,
+                }
+            }
+            if show {
+                self.ui.reply_end(&read);
+            }
+            return (Reply { text: read, ..Default::default() }, Err(e));
+        }
+    }
+
+    /// Makes a call a single time, and logs it.
+    fn once(&self, role: &str, m: &Model, msgs: &[Message], o: &Opts, show: bool) -> (Reply, Result<(), llm::Error>) {
         let mut r = Reply::default();
         let server = match self.cfg.server(&m.server) {
             Ok(s) => s,
             Err(e) => return (r, Err(e.into())),
         };
         let c = Client { server, tunnel: self.wg.tunnel() };
-        let res = c.stream(&m.id, msgs, o, &mut r, |t| {
-            if show {
-                self.ui.token(t)
-            }
-        });
-        if show {
-            self.ui.reply_end(&r.text);
-            if res.is_ok() {
-                self.ui.stats(Stats { used: r.tokens_in + r.tokens_out, window: m.window(), speed: r.speed() });
-            }
+        let res = match self.wg.fell() {
+            // Not around the tunnel, to whoever has that address here.
+            Some(why) if self.through(m) => Err(llm::Error::Unreachable(why)),
+            _ => c.stream(&m.id, msgs, o, &mut r, |t| {
+                if show {
+                    self.ui.token(t)
+                }
+            }),
+        };
+        if matches!(res, Ok(()) | Err(llm::Error::Refused(..) | llm::Error::Lost(_))) {
+            let through = c.tunnel.as_ref().is_some_and(|t| c.is_behind(t));
+            self.link.worked.borrow_mut().insert(m.server.clone(), through);
         }
         if let Some(l) = &self.log {
             l.log(role, &m.server, &m.id, (r.tokens_in, r.tokens_out), r.took, res.is_ok());
@@ -114,10 +185,67 @@ impl Session {
         (r, res)
     }
 
+    /// Whether m's server answered through the tunnel before.
+    fn through(&self, m: &Model) -> bool {
+        self.link.worked.borrow().get(&m.server) == Some(&true)
+    }
+
+    /// Whether e is a connection that worked and is gone, and may come back:
+    /// not a refusal, a stop, or a tunnel the user turned off.
+    fn is_lost(&self, m: &Model, e: &llm::Error) -> bool {
+        let off = self.wg.tunnel().is_none() && self.wg.fell().is_none();
+        matches!(e, llm::Error::Lost(_) | llm::Error::Unreachable(_))
+            && self.link.worked.borrow().contains_key(&m.server)
+            && self.link.waited.get() < self.link.most
+            && !(off && self.through(m))
+            && !stop::stopped()
+    }
+
+    /// Waits until m's server answers again, a little longer between tries
+    /// each time. e is why it is waited for; what is returned is why it ended.
+    fn wait_for(&self, m: &Model, mut e: llm::Error, pause: &mut Duration) -> Result<(), llm::Error> {
+        while self.is_lost(m, &e) {
+            let t = Instant::now();
+            let tried = match stop::sleep((*pause).min(self.link.most - self.link.waited.get())) {
+                Ok(()) => stop::within(TRY, || self.reach(m)),
+                Err(_) => break,
+            };
+            // Time the computer was asleep doesn't count.
+            self.link.waited.set(self.link.waited.get() + t.elapsed().min(*pause + TRY));
+            *pause = (*pause * 2).min(MOST_PAUSE);
+            match tried {
+                Ok(()) => return Ok(()),
+                // Any other failure is no answer either.
+                Err(last) => e = llm::Error::Unreachable(last.to_string()),
+            }
+        }
+        if stop::stopped() {
+            return Err(stop::STOPPED_TEXT.to_string().into());
+        }
+        if self.link.waited.get() >= self.link.most {
+            return Err(format!("the connection did not come back in {} minutes: {e}", self.link.most.as_secs() / 60).into());
+        }
+        Err(e)
+    }
+
+    /// Whether m's server answers now, bringing the tunnel back if it fell. A
+    /// server behind the tunnel is never tried around it.
+    fn reach(&self, m: &Model) -> Result<(), llm::Error> {
+        if self.through(m) {
+            self.wg.revive(&self.cfg)?;
+        }
+        let tunnel = self.wg.tunnel();
+        if tunnel.is_none() && self.through(m) {
+            return Err("the tunnel was turned off".to_string().into());
+        }
+        Client { server: self.cfg.server(&m.server)?, tunnel }.answers()
+    }
+
     /// Sends one message to the worker and runs its tool calls until it
     /// answers without one. attached are its images, beside those it names.
     pub fn send(&mut self, text: &str, attached: Vec<Image>) -> R<()> {
         self.consults = 0;
+        self.link.waited.set(Duration::ZERO);
         let asked = !attached.is_empty();
         if asked {
             self.blind = None; // worth another try
@@ -179,6 +307,7 @@ impl Session {
                 };
                 self.msgs.push(Message { call_id: tc.id.clone(), ..Message::new("tool", content) });
             }
+            self.save();
             stop::check().map_err(|e| e.to_string())?;
             step += 1;
         }
@@ -371,6 +500,7 @@ impl Session {
         if q.is_empty() {
             return Err("usage: /consult <question>".into());
         }
+        self.link.waited.set(Duration::ZERO);
         let advice = self.advise(q, true)?;
         self.msgs.push(Message::new("user", format!("Advice from the consult model on: {q}\n\n{advice}")));
         self.msgs.push(Message::new("assistant", "Noted."));
@@ -431,7 +561,8 @@ impl Session {
         }
         let msgs = [Message::new("system", TERSE_FIX), Message::new("user", text.as_str())];
         let o = Opts { max_tokens: 300, ..Default::default() };
-        let (r, res) = self.call("terse", &self.cfg.worker, &msgs, &o, false);
+        // Not worth waiting for: the reply is there already.
+        let (r, res) = self.once("terse", &self.cfg.worker, &msgs, &o, false);
         let short = r.text.trim();
         if res.is_err() || short.is_empty() || short.contains("```") || words(short) >= words(&text) {
             return;

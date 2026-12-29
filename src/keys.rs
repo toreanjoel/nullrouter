@@ -13,7 +13,7 @@
 
 use crate::{
     config::{Config, Server, WireGuard},
-    util, vault,
+    stop, util, vault,
     wg::{self, Tunnel},
 };
 use std::{
@@ -415,6 +415,20 @@ impl Manager {
         }
     }
 
+    /// Why the tunnel went down by itself, if it did; one the user closed
+    /// stays closed.
+    pub fn fell(&self) -> Option<String> {
+        let st = self.st.lock().unwrap();
+        (st.up.is_none() && !st.why.is_empty()).then(|| st.why.clone())
+    }
+
+    /// Brings a tunnel that went down by itself up again, with another key if
+    /// need be.
+    pub fn revive(&self, cfg: &Config) -> Result<(), String> {
+        let Some(why) = self.fell() else { return Ok(()) };
+        self.up(cfg, &|_| {}).inspect_err(|_| self.st.lock().unwrap().why = why)
+    }
+
     pub fn tunnel(&self) -> Option<Arc<Tunnel>> {
         self.st.lock().unwrap().up.as_ref().map(|u| u.tunnel.clone())
     }
@@ -493,7 +507,9 @@ impl Manager {
     fn abandoned(&self, ks: &[Key]) -> Vec<Key> {
         let mark = |k: &Key| fs::read(self.file(&format!("{}.inuse", k.name)));
         let was: Vec<_> = ks.iter().map(|k| mark(k).ok()).collect();
-        thread::sleep(self.beat * 4);
+        if stop::sleep(self.beat * 4).is_err() {
+            return vec![];
+        }
         ks.iter()
             .zip(was)
             .filter(|(k, was)| match mark(k) {
@@ -668,6 +684,7 @@ mod tests {
 
     #[test]
     fn a_mark_left_behind_is_taken_over() {
+        let _g = crate::tests::alone(); // a stopped turn ends the wait for it
         let m = folder("left");
         for n in ["a", "b"] {
             fs::write(m.file(&format!("{n}.inuse")), "0011223344556677 0000000003\nold-laptop\n").unwrap();
@@ -678,6 +695,7 @@ mod tests {
 
     #[test]
     fn a_key_taken_by_another_device_is_let_go() {
+        let _g = crate::tests::alone();
         let m = folder("lost");
         up(&m).unwrap();
         let mark = "ffffffffffffffff 0000000001\nother\n";
@@ -690,5 +708,13 @@ mod tests {
         }
         assert!(m.tunnel().is_none() && m.status().contains("another device took its key"));
         assert_eq!(fs::read_to_string(m.file("a.inuse")).unwrap(), mark, "the other device's mark stays");
+        // A run that waits for the tunnel gets it back with another key.
+        assert!(m.fell().is_some_and(|why| why.contains("took its key")));
+        m.revive(&Config::default()).unwrap();
+        assert!(m.status().contains("key b") && m.fell().is_none(), "{}", m.status());
+        // One turned off by the user stays off.
+        m.down();
+        m.revive(&Config::default()).unwrap();
+        assert!(m.tunnel().is_none() && m.fell().is_none());
     }
 }

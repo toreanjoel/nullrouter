@@ -538,6 +538,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn commands() {
+        let _g = crate::tests::alone(); // a stopped turn stops commands too
         let w = space("commands");
         assert_eq!(call(&w, "run", json!({"command": "echo a; echo b >&2; echo c; exit 3"})), "exit 3\na\nb\nc\n");
         let t = Instant::now();

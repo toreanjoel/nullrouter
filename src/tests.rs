@@ -23,7 +23,10 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc, Mutex, MutexGuard,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -37,9 +40,12 @@ pub fn alone() -> MutexGuard<'static, ()> {
 
 /// A model server that gives these replies in turn: text, a tool call
 /// ("name {json}"), "!400 why" for a refusal, "hang" to stop after a word.
+/// After "cut " the connection ends with the reply half done; "gone " also
+/// takes the server away, until off is cleared.
 struct Fake {
     url: String,
     asked: Arc<Mutex<Vec<Value>>>,
+    off: Arc<AtomicBool>,
 }
 
 fn fake(replies: &[&str]) -> Fake {
@@ -48,9 +54,14 @@ fn fake(replies: &[&str]) -> Fake {
     let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
     let replies: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(replies.iter().map(|s| s.to_string()).collect()));
     let log = asked.clone();
+    let off: Arc<AtomicBool> = Arc::default();
+    let is_off = off.clone();
     thread::spawn(move || {
         for c in l.incoming().flatten() {
-            let (log, replies) = (log.clone(), replies.clone());
+            if is_off.load(SeqCst) {
+                continue; // closed at once
+            }
+            let (log, replies, off) = (log.clone(), replies.clone(), is_off.clone());
             thread::spawn(move || {
                 let (head, body) = request(&c);
                 let mut c = c;
@@ -72,6 +83,10 @@ fn fake(replies: &[&str]) -> Fake {
                     thread::sleep(Duration::from_secs(10));
                     return;
                 }
+                let gone = r.strip_prefix("gone ");
+                off.fetch_or(gone.is_some(), SeqCst);
+                let cut = gone.or(r.strip_prefix("cut "));
+                let r = cut.unwrap_or(&r);
                 if let Some((name, args)) = r.split_once(" {").filter(|(n, _)| !n.contains(' ')) {
                     // In pieces, as servers send them.
                     let args = format!("{{{args}");
@@ -81,12 +96,15 @@ fn fake(replies: &[&str]) -> Fake {
                 } else {
                     let _ = send(json!({"choices": [{"delta": {"content": r}}]}));
                 }
+                if cut.is_some() {
+                    return;
+                }
                 let _ = send(json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 5}}));
                 let _ = write!(c, "data: [DONE]\n\n");
             });
         }
     });
-    Fake { url, asked }
+    Fake { url, asked, off }
 }
 
 fn request(c: &TcpStream) -> (String, Vec<u8>) {
@@ -183,6 +201,7 @@ fn session(name: &str, f: &Fake, ui: Arc<dyn Ui>) -> Session {
         last_in: 0,
         consults: 0,
         blind: None,
+        link: Default::default(),
     }
 }
 
@@ -310,6 +329,204 @@ fn failures_do_not_spoil_the_chat() {
     assert_eq!(s.msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["two", "fine"]);
 }
 
+const LOST: &str = "  connection lost, waiting...";
+const BACK: &str = "  back, carrying on";
+
+/// Waits for something another thread does.
+fn soon(what: &str, ok: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(Instant::now() < end, "never: {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn contents(ms: &[Message]) -> Vec<&str> {
+    ms.iter().map(|m| m.content.as_str()).collect()
+}
+
+#[test]
+fn a_reply_cut_off_is_asked_for_again() {
+    let _g = alone();
+    let f = fake(&["cut Half of the ans", "cut Half ag", "The whole answer.", "Two."]);
+    let ui = Script::new(&["one", "two"]);
+    let mut s = session("cut", &f, ui.clone());
+    s.run();
+    let seen: Vec<String> = ui.seen.lock().unwrap().iter().skip(2).cloned().collect();
+    assert_eq!(seen[..8], ["reply: ", LOST, BACK, "reply: ", LOST, BACK, "reply: The whole answer.", "used 105 of 8192"]);
+    assert_eq!(contents(&s.msgs), ["one", "The whole answer.", "two", "Two."], "nothing of the halves is kept");
+    let asked = f.asked.lock().unwrap();
+    assert!(asked.len() == 4 && asked[0] == asked[1] && asked[1] == asked[2], "the same call each time");
+}
+
+#[test]
+fn a_finished_tool_call_is_not_run_again() {
+    let _g = alone();
+    // The second reply is a whole tool call, but nothing says that it is.
+    let f = fake(&[
+        r#"run {"command":"echo x >> first.txt"}"#,
+        r#"cut run {"command":"echo x >> second.txt"}"#,
+        r#"run {"command":"echo x >> second.txt"}"#,
+        r#"explore {"question":"what is there?"}"#,
+        r#"list_dir {"path":"."}"#,
+        "cut two fi",
+        "two files",
+        "Done.",
+    ]);
+    let ui = Script::new(&["go"]);
+    let mut s = session("once", &f, ui.clone());
+    s.always.set(true);
+    s.run();
+    let t = ui.text();
+    assert!(t.ends_with("reply: Done.\nused 105 of 8192\n> ") && t.matches(LOST).count() == 2 && t.matches(BACK).count() == 2, "{t}");
+    for name in ["first.txt", "second.txt"] {
+        let b = fs::read_to_string(s.folder().join(name)).unwrap();
+        assert_eq!(b.lines().count(), 1, "{name} was written more than once");
+    }
+    assert_eq!(t.matches("    · list").count(), 1, "a helper goes on where it was too: {t}");
+    assert!(s.msgs.iter().any(|m| m.content == "two files"));
+}
+
+#[test]
+fn a_connection_that_stays_away_ends_the_run() {
+    let _g = alone();
+    let f = fake(&[r#"run {"command":"echo x >> a.txt"}"#, "gone Half of the ans", "Going on."]);
+    let ui = Script::new(&[]);
+    let mut s = session("away", &f, ui.clone());
+    s.always.set(true);
+    s.link.most = Duration::from_millis(3500);
+    let (store, folder) = (s.store.clone(), s.folder());
+    let t = Instant::now();
+    let run = thread::spawn(move || {
+        let r = s.send("go", vec![]);
+        (s, r)
+    });
+    // What is finished is saved before the end.
+    soon("waiting", || ui.text().contains(LOST));
+    let saved = store.load(&store.list(&folder)[0]).unwrap();
+    assert!(saved.len() == 3 && saved[2].role == "tool", "{saved:?}");
+    let (mut s, r) = run.join().unwrap();
+    let e = r.unwrap_err();
+    assert!(e.starts_with("the connection did not come back in 0 minutes: "), "{e}");
+    assert!(t.elapsed() > Duration::from_millis(3500) && t.elapsed() < Duration::from_secs(7), "{:?}", t.elapsed());
+    let text = ui.text();
+    assert!(text.ends_with("reply: Half of the ans") && text.matches(LOST).count() == 1 && !text.contains(BACK), "{text}");
+    // As it was before: what was read stays, and it goes on from there.
+    assert_eq!(s.msgs.last().unwrap().content, "Half of the ans");
+    assert_eq!(store.load(&s.id).unwrap(), s.msgs);
+    f.off.store(false, SeqCst);
+    s.send("continue", vec![]).unwrap();
+    assert_eq!(s.msgs.last().unwrap().content, "Going on.");
+    assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap().lines().count(), 1);
+
+    // A helper that gave up is not followed by another ten minutes.
+    let f = fake(&[r#"explore {"question":"what?"}"#, "gone Half"]);
+    let ui = Script::new(&[]);
+    let mut s = session("away-helper", &f, ui.clone());
+    s.link.most = Duration::from_millis(1200);
+    s.send("go", vec![]).unwrap_err();
+    assert_eq!(ui.text().matches(LOST).count(), 1, "{}", ui.text());
+}
+
+#[test]
+fn waiting_can_be_stopped() {
+    let _g = alone();
+    // Ctrl-C, in the terminal and with -plain.
+    let f = fake(&["gone Half of the ans"]);
+    let ui = Script::new(&["go"]);
+    let mut s = session("stop-waiting", &f, ui.clone());
+    let run = thread::spawn(move || {
+        s.run();
+        s
+    });
+    soon("waiting", || ui.text().contains(LOST));
+    thread::sleep(Duration::from_millis(1500)); // into a longer wait
+    let t = Instant::now();
+    assert!(stop::interrupt());
+    let s = run.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(ui.text().contains("reply: Half of the ans\nerror: stopped\n"), "{}", ui.text());
+    assert_eq!(contents(&s.msgs), ["go", "Half of the ans"]);
+    assert_eq!(s.store.load(&s.id).unwrap(), s.msgs);
+
+    // The page's stop button.
+    let f = fake(&["gone Half of the ans", "Back."]);
+    let srv = web::Server::start(0).unwrap();
+    let mut s = session("stop-waiting-page", &f, Arc::new(srv.clone()));
+    let mut p = Page::open(&srv);
+    let run = thread::spawn(move || srv.run(&mut s));
+    let a = p.asks("chat");
+    p.answer(&a, "go");
+    p.says(LOST);
+    assert!(!p.has("reply", "Half"), "the half is taken off the page while it waits");
+    thread::sleep(Duration::from_millis(1500));
+    let t = Instant::now();
+    p.call("POST", "/stop", "{}");
+    let a = p.asks("chat");
+    assert!(t.elapsed() < Duration::from_secs(1) && p.has("line", LOST) && p.has("line", "error: stopped"));
+    assert_eq!(p.all.iter().filter(|e| e["kind"] == "reply").count(), 1, "what was read is shown once");
+    // And it goes on when the server is back.
+    f.off.store(false, SeqCst);
+    p.answer(&a, "again");
+    let a = p.asks("chat");
+    assert!(p.has("reply", "Back."));
+    p.answer(&a, "/quit");
+    run.join().unwrap();
+}
+
+#[test]
+fn some_failures_are_not_waited_for() {
+    let _g = alone();
+    // A refusal, also when it comes after a connection that was lost.
+    let f = fake(&["fine", "!503 busy", "cut Half", "!500 broken"]);
+    let ui = Script::new(&["one", "two", "three"]);
+    session("refused", &f, ui.clone()).run();
+    let t = ui.text();
+    assert!(t.contains("error: 503 Refused: busy") && t.contains("reply: Half\nerror: 500 Refused: broken") && t.matches(LOST).count() == 1, "{t}");
+
+    // A server that never answered: what is wrong is said at once.
+    let f = fake(&[]);
+    f.off.store(true, SeqCst);
+    let ui = Script::new(&[]);
+    let mut s = session("never", &f, ui.clone());
+    s.cfg.servers[0].base_url = "http://127.0.0.1:1/v1".into();
+    assert!(s.send("hi", vec![]).unwrap_err().contains("Is the model server running?"));
+    assert!(!ui.text().contains(LOST) && s.msgs.is_empty());
+}
+
+#[test]
+fn through_the_tunnel_it_waits_unless_that_was_turned_off() {
+    let _g = alone();
+    let f = fake(&["Hello.", r#"cut run {"command":"echo x > never.txt"}"#, "Hello again.", "gone Half"]);
+    let (share, _) = crate::share::tests::shared("share-waits", &f.url, "k");
+    let key = crate::share::tests::key(&share, "laptop");
+    let ui = Script::new(&[]);
+    let mut s = session("tunnel-waits", &f, ui.clone());
+    s.always.set(true);
+    s.cfg.servers[0].base_url = key.server.clone().unwrap().base_url;
+    s.wg.up_with(&key, "a test").unwrap();
+    s.send("hi", vec![]).unwrap();
+    // nr share ends the connection as if the reply were complete.
+    s.send("and", vec![]).unwrap();
+    assert!(ui.text().contains(&format!("{LOST}\n{BACK}\nreply: Hello again.")) && !s.folder().join("never.txt").exists(), "{}", ui.text());
+
+    // Turned off while it waits: no more waiting.
+    let wg = s.wg.clone();
+    let run = thread::spawn(move || {
+        let r = s.send("more", vec![]);
+        (s, r)
+    });
+    soon("waiting again", || ui.text().matches(LOST).count() == 2);
+    wg.down();
+    let t = Instant::now();
+    let (mut s, r) = run.join().unwrap();
+    assert!(r.as_ref().is_err_and(|e| e == "the tunnel was turned off") && t.elapsed() < Duration::from_secs(5), "{:?} {r:?}", t.elapsed());
+    // And turned off before the message: no waiting at all.
+    s.cfg.servers[0].base_url = "http://127.0.0.1:1/v1".into(); // answers at once that nothing is there
+    s.send("hm", vec![]).unwrap_err();
+    assert_eq!(ui.text().matches(LOST).count(), 2, "{}", ui.text());
+}
+
 #[test]
 fn models_and_folders() {
     let _g = alone();
@@ -374,7 +591,18 @@ impl Page {
 
     /// Reads the stream until ok; the question it has then.
     fn until(&mut self, ok: impl Fn(&Value) -> bool) -> Value {
+        self.read_until(|e, _| e["type"] != "entry" && ok(e))["ask"].clone()
+    }
+
+    /// Reads the stream until this line is in the chat.
+    fn says(&mut self, text: &str) {
+        self.read_until(|_, all| all.iter().any(|e| e["kind"] == "line" && e["text"] == text));
+    }
+
+    fn read_until(&mut self, ok: impl Fn(&Value, &[Value]) -> bool) -> Value {
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
+            assert!(Instant::now() < end, "never came; have {:#?}", self.all);
             let mut l = String::new();
             self.events.read_line(&mut l).unwrap_or_else(|e| panic!("{e}; have {:#?}", self.all));
             let Ok(e) = serde_json::from_str::<Value>(&l) else { continue };
@@ -387,8 +615,8 @@ impl Page {
                 }
                 _ => {}
             }
-            if e["type"] != "entry" && ok(&e) {
-                return e["ask"].clone();
+            if ok(&e, &self.all) {
+                return e;
             }
         }
     }

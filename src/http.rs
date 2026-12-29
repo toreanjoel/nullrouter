@@ -45,13 +45,27 @@ pub fn parse_url(raw: &str) -> Result<Url, String> {
     Ok(Url { host: host.into(), port, path: path.into(), authority: authority.into() })
 }
 
+/// Why there is no reply.
+#[derive(Debug)]
+pub enum Fail {
+    Bad(String),     // the request itself: nothing was sent
+    Dial(io::Error), // no connection could be made
+    Talk(io::Error), // there was one
+}
+
+impl From<String> for Fail {
+    fn from(e: String) -> Fail {
+        Fail::Bad(e)
+    }
+}
+
 pub struct Response {
     pub status: u16,
     pub reason: String,
     pub body: BufReader<Body<BufReader<net::Stream>>>,
 }
 
-pub fn request(tunnel: Option<&Arc<Tunnel>>, method: &str, url: &str, key: &str, body: &[u8]) -> Result<Response, String> {
+pub fn request(tunnel: Option<&Arc<Tunnel>>, method: &str, url: &str, key: &str, body: &[u8]) -> Result<Response, Fail> {
     let u = parse_url(url)?;
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nr\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
@@ -59,16 +73,16 @@ pub fn request(tunnel: Option<&Arc<Tunnel>>, method: &str, url: &str, key: &str,
     );
     if !key.is_empty() {
         if key.bytes().any(|b| b < b' ' || b == 127) {
-            return Err("the server's key has characters a key can't have".into());
+            return Err(Fail::Bad("the server's key has characters a key can't have".into()));
         }
         head += &format!("Authorization: Bearer {key}\r\n");
     }
     head += "\r\n";
-    let mut c = net::dial(tunnel, &u.host, u.port).map_err(|e| e.to_string())?;
+    let mut c = net::dial(tunnel, &u.host, u.port).map_err(Fail::Dial)?;
     let mut all = head.into_bytes();
     all.extend_from_slice(body);
-    c.write_all(&all).map_err(|e| e.to_string())?;
-    read_response(BufReader::new(c)).map_err(|e| e.to_string())
+    c.write_all(&all).map_err(Fail::Talk)?;
+    read_response(BufReader::new(c)).map_err(Fail::Talk)
         .map(|(status, reason, body)| Response { status, reason, body: BufReader::new(body) })
 }
 
@@ -125,6 +139,14 @@ enum Size {
 pub struct Body<R> {
     r: R,
     size: Size,
+}
+
+impl<R> Body<R> {
+    /// Whether the server marks where the reply ends. Without that, the end
+    /// looks the same as a connection that was closed too early.
+    pub fn is_marked(&self) -> bool {
+        !matches!(self.size, Size::ToEnd)
+    }
 }
 
 impl<R: BufRead> Read for Body<R> {
