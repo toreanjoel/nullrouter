@@ -258,6 +258,7 @@ fn start(f: &Flags, dir: &std::path::Path, wg: Manager, ui: Arc<dyn Ui>) -> Resu
         last_in: 0,
         consults: 0,
         blind: None,
+        link: Default::default(),
         ui: ui.clone(),
         cfg,
         cfg_path: cfg_path.clone(),

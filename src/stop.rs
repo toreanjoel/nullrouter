@@ -41,6 +41,19 @@ pub fn check() -> io::Result<()> {
     Ok(())
 }
 
+/// Waits, but no longer than until the turn is stopped.
+pub fn sleep(time: Duration) -> io::Result<()> {
+    let end = Instant::now() + time;
+    loop {
+        check()?;
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
 /// Runs f as a turn: Ctrl-C stops it and not nr.
 pub fn turn<T>(f: impl FnOnce() -> T) -> T {
     STOPPED.store(false, SeqCst);

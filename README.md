@@ -74,8 +74,8 @@ You get six files in `dist/`. **Each fits on a floppy disk**:
 | | Apple silicon / ARM | Intel / AMD |
 |---|---|---|
 | **macOS** | `nr-darwin-arm64` 0.92 MB | `nr-darwin-amd64` 1.11 MB |
-| **Linux** | `nr-linux-arm64` 0.96 MB | `nr-linux-amd64` 1.18 MB |
-| **Windows** | `nr-windows-arm64.exe` 1.00 MB | `nr-windows-amd64.exe` 1.26 MB |
+| **Linux** | `nr-linux-arm64` 0.97 MB | `nr-linux-amd64` 1.18 MB |
+| **Windows** | `nr-windows-arm64.exe` 1.01 MB | `nr-windows-amd64.exe` 1.27 MB |
 
 Only one of them: `./build.sh dist darwin-arm64`. For a Mac file you don't need the
 `python3` and `pip` lines.

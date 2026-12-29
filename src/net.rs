@@ -64,6 +64,7 @@ fn connect(tunnel: Option<&Arc<Tunnel>>, host: &str, port: u16) -> io::Result<St
         }
     }
     let s = direct(host, port, ips)?;
+    keep_alive(&s);
     s.set_read_timeout(Some(Duration::from_millis(200)))?; // to see Ctrl-C
     Ok(Stream::Direct(s))
 }
@@ -93,6 +94,36 @@ fn direct(host: &str, port: u16, ips: Vec<IpAddr>) -> io::Result<TcpStream> {
     Err(last)
 }
 
+/// Has the system check that the other end is still there, as often as the
+/// tunnel does. A model can think for minutes without a word, and a network
+/// that is gone is just as silent.
+#[cfg(unix)]
+fn keep_alive(s: &TcpStream) {
+    #[cfg(target_vendor = "apple")]
+    use libc::TCP_KEEPALIVE as IDLE;
+    #[cfg(not(target_vendor = "apple"))]
+    use libc::TCP_KEEPIDLE as IDLE;
+    use libc::{c_int, IPPROTO_TCP, SOL_SOCKET, SO_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPINTVL};
+    let fd = std::os::fd::AsRawFd::as_raw_fd(s);
+    for (level, name, v) in [(SOL_SOCKET, SO_KEEPALIVE, 1), (IPPROTO_TCP, IDLE, 15), (IPPROTO_TCP, TCP_KEEPINTVL, 15), (IPPROTO_TCP, TCP_KEEPCNT, 5)] {
+        let v: c_int = v;
+        unsafe { libc::setsockopt(fd, level, name, (&raw const v).cast(), size_of::<c_int>() as libc::socklen_t) };
+    }
+}
+
+#[cfg(windows)]
+fn keep_alive(s: &TcpStream) {
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, name: i32, v: *const i32, len: i32) -> i32;
+    }
+    let s = std::os::windows::io::AsRawSocket::as_raw_socket(s) as usize;
+    // SO_KEEPALIVE, then TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT.
+    for (level, name, v) in [(0xffff, 8, 1), (6, 3, 15), (6, 17, 15), (6, 16, 5)] {
+        unsafe { setsockopt(s, level, name, &v, 4) };
+    }
+}
+
 /// Connects in a thread of its own, as nothing can interrupt it.
 fn connect_direct(to: SocketAddr) -> io::Result<TcpStream> {
     let (tx, rx) = mpsc::channel();
@@ -111,7 +142,9 @@ impl Read for Stream {
             Stream::Tunnel(c) => c.read(b),
             Stream::Direct(c) => loop {
                 match c.read(b) {
-                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    // Nothing yet. Elsewhere than on Windows, TimedOut means
+                    // that the other end is gone.
+                    Err(e) if e.kind() == ErrorKind::WouldBlock || (cfg!(windows) && e.kind() == ErrorKind::TimedOut) => {
                         stop::check()?;
                     }
                     r => return r,
@@ -147,5 +180,22 @@ mod tests {
         }
         let e = dial(None, "8.8.8.8", 80).err().unwrap();
         assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+    }
+
+    /// Without it a reply over a network that went away would never end.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_connection_checks_the_other_end() {
+        let _g = crate::tests::alone();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let Ok(Stream::Direct(c)) = dial(None, "127.0.0.1", l.local_addr().unwrap().port()) else { panic!("no connection") };
+        let get = |level, name| {
+            let (mut v, mut n) = (0 as libc::c_int, 4 as libc::socklen_t);
+            let r = unsafe { libc::getsockopt(std::os::fd::AsRawFd::as_raw_fd(&c), level, name, (&raw mut v).cast(), &mut n) };
+            assert_eq!(r, 0);
+            v
+        };
+        assert_ne!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        assert_eq!((get(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), get(libc::IPPROTO_TCP, libc::TCP_KEEPCNT)), (15, 5));
     }
 }

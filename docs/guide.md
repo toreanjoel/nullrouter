@@ -28,7 +28,30 @@ It also has:
 Near 75% of the context window you gave at setup, nr summarises the chat and goes on
 from the summary. Terse mode (`/terse`) keeps replies short to use less of it.
 
-Chats are saved as you go. `/sessions` lists those of this folder, `/resume` loads one.
+Chats are saved after every step. `/sessions` lists those of this folder, `/resume`
+loads one.
+
+## When the connection drops
+
+A long run survives it. nr waits for the model server to be back and carries on by
+itself, in the terminal, on the page and with `-plain`:
+
+```
+connection lost, waiting...
+back, carrying on
+```
+
+- **Nothing runs twice.** The reply that was cut off is thrown away and asked for again.
+  Commands and edits that are done stay done.
+- **It gives up after ten minutes**, trying a little less often each time. What it read
+  and did is saved: type `continue` to go on from there.
+- **You can stop it** while it waits: Esc or Ctrl-C, or the page's stop button.
+
+A network that just goes silent is noticed after about a minute and a half. If it is back
+before that, the reply simply goes on.
+
+nr doesn't wait when the server refuses a request, when you turned the tunnel off, or when
+the server hasn't answered since nr started: then you see at once what is wrong.
 
 ## Images
 

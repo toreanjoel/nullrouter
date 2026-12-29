@@ -4,7 +4,7 @@ use crate::{config::Server, http, images::Image, wg::Tunnel};
 use serde_json::{json, Value};
 use std::{
     fmt,
-    io::{BufRead, Read},
+    io::{self, BufRead, ErrorKind, Read},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -106,6 +106,10 @@ impl Message {
 pub enum Error {
     /// The server's refusal: its status and what it said.
     Refused(u16, String, String),
+    /// No connection to it could be made.
+    Unreachable(String),
+    /// The connection was lost, before the reply or in the middle of it.
+    Lost(String),
     Other(String),
 }
 
@@ -113,7 +117,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Refused(_, status, said) => write!(f, "{status}: {said}"),
-            Error::Other(e) => f.write_str(e),
+            Error::Unreachable(e) | Error::Lost(e) | Error::Other(e) => f.write_str(e),
         }
     }
 }
@@ -121,6 +125,22 @@ impl fmt::Display for Error {
 impl From<String> for Error {
     fn from(e: String) -> Error {
         Error::Other(e)
+    }
+}
+
+impl From<http::Fail> for Error {
+    fn from(e: http::Fail) -> Error {
+        // The rest is the network: gone, reset, silent, or a name not found.
+        // Stopped by the user is an Other too.
+        let network = |e: &io::Error| {
+            !matches!(e.kind(), ErrorKind::Other | ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::PermissionDenied)
+        };
+        match e {
+            http::Fail::Dial(e) if network(&e) => Error::Unreachable(e.to_string()),
+            http::Fail::Talk(e) if network(&e) => Error::Lost(e.to_string()),
+            http::Fail::Dial(e) | http::Fail::Talk(e) => Error::Other(e.to_string()),
+            http::Fail::Bad(e) => Error::Other(e),
+        }
     }
 }
 
@@ -200,6 +220,24 @@ impl Client<'_> {
         Ok(list.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
     }
 
+    /// Whether the server is there and answers. nr share, or a proxy, answers
+    /// for a model server that is off with a gateway error.
+    pub fn answers(&self) -> Result<(), Error> {
+        match self.models() {
+            Err(e @ Error::Refused(502..=504, ..)) => Err(e),
+            Ok(_) | Err(Error::Refused(..)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether it is reached through a tunnel with these ranges.
+    pub fn is_behind(&self, t: &Tunnel) -> bool {
+        http::parse_url(&self.server.base_url).is_ok_and(|u| match u.host.parse() {
+            Ok(ip) => t.routes(ip),
+            Err(_) => t.has_dns && u.host != "localhost",
+        })
+    }
+
     /// Sends the chat and calls on_text with each piece of the answer. What
     /// came before an error is in reply too.
     pub fn stream(&self, model: &str, chat: &[Message], o: &Opts, reply: &mut Reply, mut on_text: impl FnMut(&str)) -> Result<(), Error> {
@@ -217,12 +255,15 @@ impl Client<'_> {
         let mut r = self.call("POST", "/chat/completions", body.to_string().as_bytes())?;
         let mut calls: Vec<(u64, ToolCall)> = vec![];
         let mut line = Vec::new();
+        let mut finished = false; // the model said so
         let result = loop {
             line.clear();
             match r.body.by_ref().take(4 << 20).read_until(b'\n', &mut line) {
-                Ok(0) => break Ok(()),
+                // A tool call runs only when it is sure to be whole.
+                Ok(0) if finished || (calls.is_empty() && r.body.get_ref().is_marked()) => break Ok(()),
+                Ok(0) => break Err(Error::Lost("the reply was cut off".into())),
                 Ok(_) => {}
-                Err(e) => break Err(Error::Other(e.to_string())),
+                Err(e) => break Err(http::Fail::Talk(e).into()),
             }
             let Some(data) = line.strip_prefix(b"data:") else { continue };
             let data = data.trim_ascii();
@@ -239,6 +280,7 @@ impl Client<'_> {
                 reply.tokens_out = ev["usage"]["completion_tokens"].as_u64().unwrap_or(0);
             }
             for c in ev["choices"].as_array().into_iter().flatten() {
+                finished |= c["finish_reason"].is_string();
                 let d = &c["delta"];
                 let text = d["content"].as_str().unwrap_or("");
                 let part = d["tool_calls"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
