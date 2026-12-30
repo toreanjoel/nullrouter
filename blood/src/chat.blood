@@ -1,0 +1,224 @@
+/// The chat: sends messages, runs what the model asks for, saves every step.
+namespace nrb.chat
+
+const STEPS: u64 = 100
+const GIVE_UP_MS: u64 = 600_000
+
+const SYSTEM: str = "You are nr, a small assistant that works in a folder on this device with the tools given. Read a file before you edit it, do what is asked and no more, and say in a line or two what you did."
+
+@derive(std.Json) pub struct Settings { url: str, key: str, model: str, window: u64, folder: str = "" }
+
+/// A chat as it is saved.
+@derive(std.Json) struct Saved { title: str, folder: str, msgs: Vec<nrb.llm.Msg> }
+
+pub struct Session {
+    set: Settings
+    safe: nrb.safe.Safe
+    id: str
+    shell: std.sys.Command
+    msgs: Vec<nrb.llm.Msg> = []
+    always: bool = false // edits and commands without asking
+    worked: bool = false // the server has answered since the start
+}
+
+pub struct Stop { why: str }
+
+fn server(s: Session) -> nrb.llm.Server { nrb.llm.Server { url: s.set.url.clone(), key: s.set.key.clone() } }
+
+/// A folder as it is saved. nr's own work folder goes without its path: that
+/// differs on every device the drive is plugged into.
+pub fn named(safe: nrb.safe.Safe, folder: str) -> str { if folder == std.path.join(safe.dir, "work") { "work" } else { folder.clone() } }
+
+pub fn new_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let t = std.time.format_rfc3339(std.sys.Clock.wall())
+    let r = std.sys.Random.bytes(3) ?? [0, 0, 0]
+    let day = t[0..19].clone()
+    "${day.replace(":", "").replace("-", "").replace("T", "-")}-${std.enc.hex_str(r)}"
+}
+
+pub fn title(msgs: Vec<nrb.llm.Msg>) -> str {
+    for m in msgs { if m.role == "user" { let t = m.content[0..m.content.floor_char_boundary(std.num.min(m.content.len(), 60))].clone(); return t.replace("\n", " ") } }
+    ""
+}
+
+fn save(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, s: Session) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let text = std.json.encode(Saved { title: title(s.msgs), folder: named(s.safe, s.set.folder), msgs: s.msgs.clone() })
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(s.safe.dir, "chats"))?
+        nrb.safe.write(s.safe, "chats/${s.id}.json", text)?
+    } catch {
+        nrb.safe.Bad { why } => nrb.state.say(h, "nr: this chat is not saved: $why"),
+        std.sys.IoError { kind, .. } => nrb.state.say(h, "nr: this chat is not saved: $kind"),
+    }
+}
+
+/// Runs until the person stops the turn.
+fn watch(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>) needs { std.tasks.Tasks } {
+    while !nrb.state.stopped(h) { std.tasks.sleep(std.time.millis(40)) ?? return }
+}
+
+/// Waits, but no longer than until the turn is stopped.
+fn nap(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, ms: u64) needs { std.tasks.Tasks } {
+    let left = ms
+    while left > 0 && !nrb.state.stopped(h) {
+        std.tasks.sleep(std.time.millis(50)) ?? return
+        left -= std.num.min(left, 50)
+    }
+}
+
+fn try_call(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, s: Session, msgs: Vec<nrb.llm.Msg>, tools: str) -> Result<nrb.llm.Reply, nrb.llm.Fail> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    race {
+        { try nrb.llm.chat(server(s), s.set.model, msgs, tools, { t => h.with_mutex({ mut st => st.beats += 1; st.live.push(t) }) }) },
+        { watch(h); Result<nrb.llm.Reply, nrb.llm.Fail>.Err(nrb.llm.Fail { why: "stopped" }) },
+        { gone(h, s); Result<nrb.llm.Reply, nrb.llm.Fail>.Err(nrb.llm.Fail { why: "the network went silent", lost: true }) },
+    }
+}
+
+/// Runs until the server is gone without a word, as when a VPN drops: nothing
+/// comes any more, and three tries in a row can't connect.
+fn gone(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, s: Session) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let beats: u64 = 0
+    let quiet: u64 = 0
+    let missed: u64 = 0
+    while missed < 3 {
+        std.tasks.sleep(std.time.millis(1000)) ?? return
+        let n = h.with_mutex({ mut st => st.beats })
+        if n != beats { beats = n; quiet = 0; missed = 0; continue }
+        quiet += 1
+        if quiet >= 20 && quiet % 10 == 0 { if nrb.llm.there(server(s)) { missed = 0 } else { missed += 1 } }
+    }
+}
+
+fn answers(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, s: Session) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    race {
+        { (try nrb.llm.models(server(s))).is_ok() },
+        { watch(h); false },
+        { std.tasks.sleep(std.time.millis(20000)) ?? (); false },
+    }
+}
+
+/// Without what the model thought before it answered, when a server sends that
+/// as part of the answer.
+fn spoken(text: str) -> str {
+    let at = text.rfind("</think>") ?? return if text.trim().starts_with("<think>") { "" } else { text.clone() }
+    let rest: str = text[at + 8..text.len()].clone()
+    rest.trim()
+}
+
+test "thoughts are not part of the answer" {
+    assert spoken("<think>\nhm\n</think>\n\nHi.") == "Hi." && spoken("</think>Hi.") == "Hi." && spoken("Hi.") == "Hi." && spoken("<think> so") == ""
+}
+
+fn take_live(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>) -> str { h.with_mutex({ mut st => std.mem.replace(mut st.live, "") }) }
+
+/// One model call. When the connection is lost it waits for it and makes the
+/// same call again; nothing of a reply that was cut off is used.
+fn call(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, mut s: Session, msgs: Vec<nrb.llm.Msg>, tools: str) -> nrb.llm.Reply needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let read = ""
+    let waited: u64 = 0
+    let pause: u64 = 1000
+    while true {
+        let e = match move try_call(h, s, msgs, tools) {
+            .Ok(r) => { s.worked = true; let _ = take_live(h); return nrb.llm.Reply { text: spoken(r.text), ..r.clone() } },
+            .Err(e) => e,
+        }
+        let half = spoken(take_live(h))
+        if !half.trim().is_empty() { read = half }
+        let why = e.why.clone()
+        if e.lost && s.worked && !nrb.state.stopped(h) {
+            nrb.state.say(h, "  connection lost, waiting...")
+            let back = false
+            while !back && waited < GIVE_UP_MS && !nrb.state.stopped(h) {
+                let t = std.sys.Clock.now()
+                nap(h, pause)
+                if !nrb.state.stopped(h) { back = answers(h, s) }
+                waited += (std.sys.Clock.now() - t) / 1_000_000
+                pause = std.num.min(pause * 2, 30_000)
+            }
+            if back {
+                nrb.state.say(h, "  back, carrying on")
+                continue
+            }
+            why = "the connection did not come back in ten minutes: $why"
+        }
+        if !read.is_empty() {
+            nrb.state.add(h, nrb.state.Entry { kind: "reply", text: read.clone(), html: nrb.mark.html(read) })
+            s.msgs.push(nrb.llm.Msg { role: "assistant", content: read })
+        }
+        fail Stop { why: if nrb.state.stopped(h) { "stopped" } else { why } }
+    }
+    fail Stop { why: "" }
+}
+
+fn run_tool(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, mut s: Session, space: nrb.tools.Space, c: nrb.llm.Call) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let plan = nrb.tools.plan(space, c) catch { nrb.tools.No { why } => { nrb.state.say(h, "  · ${c.name}: $why"); return "error: $why" } }
+    if plan.asks && !s.always {
+        let said = nrb.state.ask(h, "approve", plan.line, plan.diff, []) ?? "n"
+        if said == "a" { s.always = true }
+        let ok = said == "y" || said == "a"
+        nrb.state.add(h, nrb.state.Entry { kind: "change", text: plan.line.clone(), diff: plan.diff.clone(), ok })
+        if !ok { return "the person declined this" }
+    } else {
+        nrb.state.say(h, "  · ${plan.line}")
+    }
+    race {
+        { nrb.tools.call(space, c) catch { nrb.tools.No { why } => "error: $why" } },
+        { watch(h); "stopped by the person" },
+    }
+}
+
+pub fn turn(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, mut s: Session, text: str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let before = s.msgs.len()
+    s.msgs.push(nrb.llm.Msg { role: "user", content: text.clone() })
+    let space = nrb.tools.Space { root: s.set.folder.clone(), own: s.safe.dir.clone(), shell: s.shell.clone() }
+    let tools = if s.set.folder.is_empty() { "" } else { nrb.tools.SPECS }
+    defer save(h, s)
+    for step in 0..STEPS {
+        let msgs: Vec<nrb.llm.Msg> = [nrb.llm.Msg { role: "system", content: SYSTEM }]
+        for m in s.msgs { msgs.push(m.clone()) }
+        let r = call(h, mut s, msgs, tools) catch { e => {
+            if step == 0 && s.msgs.len() == before + 1 { let _ = s.msgs.pop() ?? return } // unanswered: not part of the chat
+            fail e
+        } }
+        h.with_mutex({ mut st =>
+            if r.used > 0 { st.status.used = r.used }
+            if r.ms > 0 && r.out > 0 { st.status.speed = r.out * 1000 / r.ms }
+        })
+        if !r.text.trim().is_empty() { nrb.state.add(h, nrb.state.Entry { kind: "reply", text: r.text.clone(), html: nrb.mark.html(r.text) }) }
+        s.msgs.push(nrb.llm.Msg { role: "assistant", content: r.text.clone(), calls: r.calls.clone() })
+        if r.calls.len() == 0 { return }
+        for c in r.calls {
+            let said = if nrb.state.stopped(h) { "stopped by the person" } else { run_tool(h, mut s, space, c) }
+            s.msgs.push(nrb.llm.Msg { role: "tool", content: said, call_id: c.id.clone() })
+        }
+        save(h, s)
+        if nrb.state.stopped(h) { fail Stop { why: "stopped" } }
+        if s.set.window > 0 && r.used * 10 > s.set.window * 9 { fail Stop { why: "the chat fills the model's memory: /new starts another" } }
+    }
+    fail Stop { why: "stopped after $STEPS steps: say continue to go on" }
+}
+
+pub struct Chat { id: str, title: str, when: str }
+
+pub fn saved(safe: nrb.safe.Safe, folder: str) -> Vec<Chat> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(std.path.join(safe.dir, "chats")) ?? [] { if e.name.ends_with(".json") { names.push(e.name.clone()) } }
+    names.sort()
+    let out: Vec<Chat> = []
+    while names.len() > 0 && out.len() < 100 {
+        let name = names.pop() ?? break
+        let text: Option<str> = try nrb.safe.read(safe, "chats/$name")
+        let c = std.json.decode<Saved>(text ?? "") catch { _ => continue }
+        if c.folder == named(safe, folder) && name.len() > 20 {
+            out.push(Chat { id: name[0..name.len() - 5].clone(), title: c.title.clone(), when: "${name[0..4]}-${name[4..6]}-${name[6..8]}T${name[9..11]}:${name[11..13]}:${name[13..15]}Z" })
+        }
+    }
+    out
+}
+
+pub fn load(safe: nrb.safe.Safe, id: str) -> Option<Vec<nrb.llm.Msg>> needs { std.sys.Fs } {
+    for i in 0..id.len() { let c = id.byte(i);  if !(c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return .None } }
+    let text: Option<str> = try nrb.safe.read(safe, "chats/$id.json")
+    let c = std.json.decode<Saved>(text ?? "") catch { _ => return .None }
+    .Some(c.msgs.clone())
+}

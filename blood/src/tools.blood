@@ -1,0 +1,215 @@
+/// What the model may do in the folder it works in, and nowhere else.
+namespace nrb.tools
+
+/// shell runs SCRIPT; it is made once, at the start, as only the main thread
+/// may look at the environment.
+pub struct Space { root: str, own: str, shell: std.sys.Command }
+
+const SCRIPT: str = "@nr-script@"
+
+pub fn shell() -> std.sys.Command needs { std.sys.Env } { std.sys.shell_command(SCRIPT) }
+
+/// The shell's command for script, quoted as Blood quotes it for this system.
+fn script(shell: std.sys.Command, text: str) -> std.sys.Command {
+    let args: Vec<str> = []
+    for a in shell.args { args.push(if a == SCRIPT { text.clone() } else { a.clone() }) }
+    let tail: Option<str> = if shell.raw_win_args is .Some(t) { .Some(t.replace(SCRIPT, text)) } else { .None }
+    std.sys.Command { args, raw_win_args: tail, ..shell.clone() }
+}
+
+const MOST: u64 = 8000
+
+pub const SPECS: str = r#"[
+{"type":"function","function":{"name":"list_dir","description":"List a folder","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+{"type":"function","function":{"name":"read_file","description":"Read a text file, from a line on","parameters":{"type":"object","properties":{"path":{"type":"string"},"from":{"type":"integer"}},"required":["path"]}}},
+{"type":"function","function":{"name":"grep","description":"Find lines containing a text in the files below a folder","parameters":{"type":"object","properties":{"text":{"type":"string"},"path":{"type":"string"}},"required":["text"]}}},
+{"type":"function","function":{"name":"write_file","description":"Create a file, or replace all of it","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+{"type":"function","function":{"name":"edit_file","description":"Replace old, which must be in the file exactly once, with new","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}},
+{"type":"function","function":{"name":"run","description":"Run a shell command in the folder","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}
+]"#
+
+pub struct No { why: str }
+
+/// The real path of p, links followed, when that is in the folder. What is
+/// not there yet counts as where it would be.
+fn inside(s: Space, p: str) -> str needs { std.sys.Fs } fails { No } {
+    let full = std.path.normalize(if std.path.is_abs(p) { p.clone() } else { std.path.join(s.root, p) })
+    let real = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => fail No { why: "$p can't be reached" } }
+    let flavor = std.path.host_flavor()
+    if real != s.root && !std.path.is_under_in(flavor, real, s.root) { fail No { why: "$p is outside the folder" } }
+    let low = std.text.ascii_lower_str(real)
+    if low.contains("nr-blood.") || std.path.is_under_in(flavor, low, std.text.ascii_lower_str(std.path.join(s.own, "chats"))) { fail No { why: "$p belongs to nr itself" } }
+    real
+}
+
+fn cut(s: str) -> str {
+    if s.len() <= MOST { return s.clone() }
+    let a = s.floor_char_boundary(MOST / 2)
+    let b = s.floor_char_boundary(s.len() - MOST / 2)
+    "${s[0..a]}\n… ${b - a} characters cut …\n${s[b..s.len()]}"
+}
+
+/// The lines that change, without those around them.
+pub fn diff(old: str, new: str) -> str {
+    let a = if old.is_empty() { [] } else { old.lines() }
+    let b = if new.is_empty() { [] } else { new.lines() }
+    let from: u64 = 0
+    while from < a.len() && from < b.len() && a[from] == b[from] { from += 1 }
+    let ea = a.len()
+    let eb = b.len()
+    while ea > from && eb > from && a[ea - 1] == b[eb - 1] { ea -= 1; eb -= 1 }
+    let out = ""
+    let n: u64 = 0
+    for i in from..ea { if n < 40 { out.push("-${a[i]}\n") }; n += 1 }
+    for i in from..eb { if n < 40 { out.push("+${b[i]}\n") }; n += 1 }
+    if n > 40 { out.push("… ${n - 40} more lines\n") }
+    if n == 0 { "(no change)\n" } else { out }
+}
+
+/// What a call wants to do, on a line; and for an edit, what it changes.
+pub struct Plan { line: str, diff: str = "", asks: bool = false }
+
+fn arg(v: std.json.Value, name: str) -> str { (v.get(name) ?? .Null).as_str() ?? "" }
+
+fn read_text(path: str, named: str) -> str needs { std.sys.Fs } fails { No } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail No { why: "$named: ${if kind is .NotFound { "no such file" } else { "can't be read" }}" },
+        std.Malformed { .. } => fail No { why: "$named is not a text file" },
+    }
+}
+
+fn edited(s: Space, v: std.json.Value) -> (str, str, str) needs { std.sys.Fs } fails { No } {
+    let name = arg(v, "path")
+    let path = inside(s, name)?
+    let was = read_text(path, name)?
+    let old = arg(v, "old")
+    let n = if old.is_empty() { 0 } else { was.split(old).len() - 1 }
+    if n != 1 { fail No { why: "old must be in $name exactly once; it is there $n times. Read the file with read_file and copy old from it, without the line numbers." } }
+    (path, was.clone(), was.replace(old, arg(v, "new")))
+}
+
+pub fn plan(s: Space, c: nrb.llm.Call) -> Plan needs { std.sys.Fs } fails { No } {
+    let v = std.json.Value.parse(c.args) catch { _ => fail No { why: "the arguments are not JSON" } }
+    let p = arg(v, "path")
+    match c.name {
+        "list_dir" => Plan { line: "list $p" },
+        "read_file" => Plan { line: "read $p" },
+        "grep" => Plan { line: "grep ${arg(v, "text")}" },
+        "run" => Plan { line: "run: ${arg(v, "command")}", asks: true },
+        "edit_file" => { let (_, was, now) = edited(s, v)?; Plan { line: "edit $p", diff: diff(was, now), asks: true } },
+        "write_file" => {
+            let path = inside(s, p)?
+            let was = if std.sys.Fs.exists(path) ?? false { read_text(path, p)? } else { "" }
+            Plan { line: "write $p", diff: diff(was, arg(v, "content")), asks: true }
+        },
+        _ => fail No { why: "there is no tool ${c.name}" },
+    }
+}
+
+fn save(path: str, text: str) needs { std.sys.Fs } fails { No } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") ?? ()
+    let part = "$path.part"
+    std.sys.Fs.write(part, std.bytes.of_str(text)) catch { std.sys.IoError { .. } => fail No { why: "could not write it" } }
+    std.sys.Fs.rename(part, path) catch { std.sys.IoError { .. } => { std.sys.Fs.remove(part) ?? (); fail No { why: "could not write it" } } }
+}
+
+fn find(s: Space, dir: str, text: str, mut out: str, mut hits: u64) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if hits >= 100 { return }
+        if e.name.starts_with(".git") || e.name == "node_modules" || e.name == "target" || e.name.contains("nr-blood.") { continue }
+        let at = std.path.join(dir, e.name)
+        if e.kind is .Dir { find(s, at, text, mut out, mut hits) }
+        if e.kind is .File {
+            let body = std.sys.Fs.read_text(at) ?? ""
+            if body.contains(text) {
+                let n: u64 = 0
+                for l in body.lines() {
+                    n += 1
+                    if hits < 100 && l.contains(text) { hits += 1; out.push("${at[s.root.len() + 1..at.len()]}:$n: ${l[0..l.floor_char_boundary(std.num.min(l.len(), 200))]}\n") }
+                }
+            }
+        }
+    }
+}
+
+pub fn call(s: Space, c: nrb.llm.Call) -> str needs { std.sys.Fs, std.sys.Process } fails { No } {
+    let v = std.json.Value.parse(c.args) catch { _ => fail No { why: "the arguments are not JSON" } }
+    let p = arg(v, "path")
+    match c.name {
+        "list_dir" => {
+            let out = ""
+            let dir = inside(s, p)?
+            let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => fail No { why: "$p: no such folder" } }
+            for e in all { out.push("${e.name}${if e.kind is .Dir { "/" } else { "" }}\n") }
+            if out.is_empty() { "(empty)" } else { cut(out) }
+        },
+        "read_file" => {
+            let from = (v.get("from") ?? .Null).as_u64() ?? 1
+            let lines = read_text(inside(s, p)?, p)?.lines()
+            let out = ""
+            for i in std.num.max(from, 1) - 1..lines.len() { if out.len() < MOST { out.push("${i + 1}: ${lines[i]}\n") } else { out.push("… more: read from line ${i + 1}\n"); break } }
+            if out.is_empty() { "(empty)" } else { out }
+        },
+        "grep" => {
+            let out = ""
+            let hits: u64 = 0
+            find(s, inside(s, if p.is_empty() { "." } else { p })?, arg(v, "text"), mut out, mut hits)
+            if hits == 0 { "nothing found" } else { cut(out) }
+        },
+        "write_file" => {
+            save(inside(s, p)?, arg(v, "content"))?
+            "written"
+        },
+        "edit_file" => { let (path, _, now) = edited(s, v)?; save(path, now)?; "done" },
+        "run" => {
+            let cmd = std.sys.Command { cwd: s.root.clone(), timeout_ns: 120_000_000_000, ..script(s.shell, arg(v, "command")) }
+            let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail No { why: "could not start it" } }
+            let how = if r.timed_out { "stopped after two minutes" } else { match r.status { .Code { code } => "exit $code", _ => "ended by a signal" } }
+            "$how\n${cut("${r.stdout}${r.stderr}")}"
+        },
+        _ => fail No { why: "there is no tool ${c.name}" },
+    }
+}
+
+fn tried(s: Space, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    call(s, nrb.llm.Call { id: "", name: name.clone(), args: args.clone() }) catch { No { why } => "no: $why" }
+}
+
+test "stays in the folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("nrb")?
+        defer { std.r#test.TempDir.close(move t) ?? () }
+        let top = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$top/work/sub")?
+        std.sys.write_text("$top/secret", "no")?
+        std.sys.write_text("$top/work/a.txt", "one\ntwo\nthree\n")?
+        let s = Space { root: "$top/work", own: top.clone(), shell: shell() }
+        assert tried(s, "read_file", "{\"path\":\"../secret\"}").contains("outside")
+        assert tried(s, "read_file", "{\"path\":\"$top/secret\"}").contains("outside")
+        assert tried(s, "write_file", "{\"path\":\"sub/../../x\",\"content\":\"x\"}").contains("outside")
+        std.sys.Fs.symlink(top, "$top/work/link")?
+        assert tried(s, "read_file", "{\"path\":\"link/secret\"}").contains("outside")
+        assert tried(s, "write_file", "{\"path\":\"link/none/new\",\"content\":\"x\"}").contains("outside")
+        assert tried(s, "write_file", "{\"path\":\"new/a/b\",\"content\":\"x\"}") == "written"
+        assert tried(s, "read_file", "{\"path\":\"NR-Blood.safe\"}").contains("belongs to nr")
+        assert tried(s, "write_file", "{\"path\":\"link/new\",\"content\":\"x\"}").contains("outside")
+        assert tried(s, "write_file", "{\"path\":\"nr-blood.json\",\"content\":\"x\"}").contains("belongs to nr")
+        assert tried(s, "edit_file", "{\"path\":\"a.txt\",\"old\":\"two\",\"new\":\"2\"}") == "done"
+        assert tried(s, "read_file", "{\"path\":\"a.txt\",\"from\":2}") == "2: 2\n3: three\n"
+        assert tried(s, "edit_file", "{\"path\":\"a.txt\",\"old\":\"e\",\"new\":\"2\"}").contains("exactly once")
+        assert tried(s, "grep", "{\"text\":\"three\"}") == "a.txt:3: three\n"
+        assert tried(s, "run", "{\"command\":\"echo hi; exit 3\"}") == "exit 3\nhi\n"
+    }
+}
+
+test "a command for Windows is quoted by cmd's rules" {
+    provide { std.sys.Host } {
+        let c = script(std.sys.shell_command_for(.Windows, SCRIPT), "echo \"a b\" & dir")
+        assert (c.raw_win_args ?? "").ends_with("/c \"echo \"a b\" & dir\"")
+    }
+}
+
+test "a diff shows what changes" {
+    assert diff("a\nb\nc", "a\nx\nc") == "-b\n+x\n"
+    assert diff("a", "a") == "(no change)\n"
+}

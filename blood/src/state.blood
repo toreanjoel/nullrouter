@@ -1,0 +1,75 @@
+/// The chat as the terminal and the page both show it. The chat's own task
+/// changes it; a screen only reads it, and answers what is asked.
+namespace nrb.state
+
+@derive(std.Json) pub struct Entry { kind: str, text: str, html: str = "", diff: str = "", ok: bool = false, when: str = "" }
+
+@derive(std.Json) pub struct Ask { id: u64, kind: str, prompt: str, diff: str = "", options: Vec<str> = [], cancel: bool = true }
+
+@derive(std.Json) pub struct Status { title: str = "", folder: str = "", model: str = "", tunnel: str = "", used: u64 = 0, window: u64 = 0, speed: u64 = 0, terse: bool = false }
+
+pub struct State {
+    entries: Vec<Entry> = []
+    live: str = ""            // the reply being written
+    ask: Option<Ask> = .None  // what the chat waits for
+    asks: u64 = 0
+    reply: Option<str> = .None
+    stop: bool = false        // the person stopped this turn
+    status: Status = Status {}
+    ended: str = ""
+    beats: u64 = 0            // goes up whenever the model server sends something
+    rev: u64 = 0              // goes up when entries change in another way than by one more
+    link: str = ""            // the page's address, once it is open
+    code: str = ""            // what the link's page trades for a key
+    keys: Vec<str> = []
+}
+
+/// Shared by the chat's task and the screens.
+pub fn new() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State {}) }
+
+pub fn say(h: std.sync.Shared<std.sync.Mutex<State>>, text: str) needs { std.sys.Clock } { add(h, Entry { kind: "line", text: text.clone() }) }
+
+pub fn add(h: std.sync.Shared<std.sync.Mutex<State>>, move e: Entry) needs { std.sys.Clock } {
+    let e = Entry { when: std.time.format_rfc3339(std.sys.Clock.wall()), ..e }
+    h.with_mutex({ mut s => s.entries.push(e.clone()) })
+}
+
+pub fn stopped(h: std.sync.Shared<std.sync.Mutex<State>>) -> bool { h.with_mutex({ mut s => s.stop || !s.ended.is_empty() }) }
+
+/// Asks the person something and waits. None: they stopped the turn.
+pub fn ask(h: std.sync.Shared<std.sync.Mutex<State>>, kind: str, prompt: str, diff: str, options: Vec<str>) -> Option<str> needs { std.sys.Clock } {
+    h.with_mutex({ mut s =>
+        s.asks += 1
+        s.reply = .None
+        s.ask = .Some(Ask { id: s.asks, kind: kind.clone(), prompt: prompt.clone(), diff: diff.clone(), options: options.clone() })
+    })
+    while true {
+        let r = h.with_mutex({ mut s =>
+            if s.reply is .Some(_) { s.ask = .None }
+            std.mem.replace(mut s.reply, .None)
+        })
+        if r is .Some(text) { return .Some(text.clone()) }
+        if stopped(h) {
+            h.with_mutex({ mut s => s.ask = .None })
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    .None
+}
+
+/// A screen's answer to question id. False when it is no longer asked.
+pub fn answer(h: std.sync.Shared<std.sync.Mutex<State>>, id: u64, text: str) -> bool {
+    h.with_mutex({ mut s =>
+        let now = if s.ask is .Some(a) { a.id == id && !(s.reply is .Some(_)) } else { false }
+        if now { s.reply = .Some(text.clone()) }
+        now
+    })
+}
+
+pub fn stop(h: std.sync.Shared<std.sync.Mutex<State>>) {
+    h.with_mutex({ mut s =>
+        let idle = if s.ask is .Some(a) { a.kind == "chat" } else { false }
+        if !idle { s.stop = true }
+    })
+}

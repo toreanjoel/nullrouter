@@ -1,0 +1,191 @@
+/// The chat in the whole terminal.
+namespace nrb.screen
+
+@derive(Copy) pub enum Msg { Look, Quit }
+
+@derive(Copy, Eq) enum Look { Plain, Dim, You, Add, Del, Bad, Head }
+
+struct Line { text: str, look: Look }
+
+pub struct Screen {
+    input: tui.TextInputState
+    lines: Vec<Line> = []
+    seen: u64 = 0
+    rev: u64 = 0
+    cols: u16 = 0
+    up: u64 = 0        // lines scrolled back
+    page: u64 = 10
+    past: Vec<str> = [] // what was typed before
+    at: u64 = 0
+}
+
+pub fn Screen.new() -> Screen { Screen { input: tui.TextInputState.multiline() } }
+
+fn color(l: Look) -> tui.TextOptions {
+    let gold = ui.tokens.PackedColor.rgb(232, 176, 92)
+    let ember = ui.tokens.PackedColor.rgb(255, 122, 61)
+    match l {
+        .Plain => .{},
+        .Dim => .{ dim: true },
+        .You => .{ foreground: gold, bold: true },
+        .Add => .{ foreground: ui.tokens.PackedColor.rgb(126, 190, 126) },
+        .Del => .{ foreground: ui.tokens.PackedColor.rgb(222, 108, 108) },
+        .Bad => .{ foreground: ui.tokens.PackedColor.rgb(222, 108, 108) },
+        .Head => .{ foreground: ember, bold: true },
+    }
+}
+
+/// Breaks text into lines of w cells.
+fn wrap(mut out: Vec<Line>, text: str, first: str, rest: str, w: u64, look: Look) {
+    let lead = first.clone()
+    for l in terminal.sanitize(text).lines() {
+        let at: u64 = 0
+        while true {
+            let b = ui.tokens.wrap_break(l, at, l.len(), std.num.max(w, 8) - 2)
+            out.push(Line { text: "$lead${l[at..b.end]}", look })
+            lead = rest.clone()
+            if b.next >= l.len() || b.next <= at { break }
+            at = b.next
+        }
+    }
+}
+
+fn lay(mut out: Vec<Line>, e: nrb.state.Entry, w: u64) {
+    match e.kind {
+        "user" => { out.push(Line { text: "", look: .Plain }); wrap(mut out, e.text, "› ", "  ", w, .You) },
+        "reply" => { out.push(Line { text: "", look: .Plain }); wrap(mut out, e.text, "", "", w, .Plain) },
+        "change" => {
+            wrap(mut out, "${e.text}  ${if e.ok { "allowed" } else { "refused" }}", "  · ", "    ", w, .Dim)
+            show_diff(mut out, e.diff, w)
+        },
+        _ => wrap(mut out, e.text, "", "  ", w, if e.text.starts_with("error:") { .Bad } else { .Dim }),
+    }
+}
+
+fn show_diff(mut out: Vec<Line>, diff: str, w: u64) {
+    for l in diff.lines() { wrap(mut out, l, "    ", "      ", w - std.num.min(w, 4), if l.starts_with("+") { .Add } else if l.starts_with("-") { .Del } else { .Dim }) }
+}
+
+pub fn draw(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, mut s: Screen, mut v: tui.View<Msg>) {
+    let w = v.cols.to_u64()
+    let extra: Vec<Line> = []
+    let top = ""
+    let busy = false
+    let hint = ""
+    h.with_mutex({ mut st =>
+        if s.cols != v.cols || s.rev != st.rev {
+            s.lines = []
+            s.seen = 0
+            s.cols = v.cols
+            s.rev = st.rev
+        }
+        for i in s.seen..st.entries.len() { lay(mut s.lines, st.entries[i], w) }
+        s.seen = st.entries.len()
+        if !st.live.trim().is_empty() { extra.push(Line { text: "", look: .Plain }); wrap(mut extra, st.live, "", "", w, .Plain) }
+        let x = st.status.clone()
+        let full = if x.window > 0 && x.used > 0 { "  ctx ${x.used * 100 / x.window}%" } else { "" }
+        let speed = if x.speed > 0 { "  ${x.speed} tok/s" } else { "" }
+        top = "◆ nr  ${x.model}  ${std.path.file_name(x.folder) ?? "no folder"}$full$speed"
+        busy = true
+        if st.ask is .Some(a) {
+            busy = false
+            match a.kind {
+                "chat" => hint = "enter send · alt+enter new line · pgup/pgdn scroll · /help",
+                "approve" => {
+                    extra.push(Line { text: "", look: .Plain })
+                    wrap(mut extra, a.prompt, "", "  ", w, .Head)
+                    show_diff(mut extra, a.diff, w)
+                    hint = "allow this?  y yes · n no · a yes to everything from now on"
+                },
+                "choose" => {
+                    extra.push(Line { text: "", look: .Plain })
+                    for i in 0..a.options.len() { wrap(mut extra, a.options[i], "  ${i + 1}) ", "     ", w, .Plain) }
+                    hint = "${a.prompt}: its number, then enter · esc cancel"
+                },
+                _ => hint = "${a.prompt}, then enter · esc cancel",
+            }
+        }
+    })
+    if busy { hint = "working… esc stops it" }
+    let rows = v.rows.to_u64()
+    let typed = std.num.clamp(s.input.line_count(), 1, 6)
+    let body = if rows > typed + 4 { rows - typed - 4 } else { 1 }
+    s.page = body
+    let total = s.lines.len() + extra.len()
+    s.up = std.num.min(s.up, if total > body { total - body } else { 0 })
+    let end = total - s.up
+    let from = if end > body { end - body } else { 0 }
+    let text = s.input.text()
+    let back = s.up
+    v.col(.{ width: .Fill, height: .Fill }) { mut v =>
+        v.text(top, color(.Head))
+        v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
+            for i in from..end {
+                if i < s.lines.len() { v.text(s.lines[i].text, color(s.lines[i].look)) } else { v.text(extra[i - s.lines.len()].text, color(extra[i - s.lines.len()].look)) }
+            }
+        }
+        v.text(if back > 0 { "↓ $back more lines" } else { " " }, color(.Dim))
+        tui.text_input(mut v, "in", mut s.input, "Message nr", .{ width: .Fill, height: .Fixed { cells: typed.to_u16() } })
+        v.text(hint, color(.Dim))
+    }
+    let _ = text
+}
+
+pub fn on(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, mut s: Screen, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    match ev {
+        .Paste { span } => {
+            let text = std.bytes.to_str(raw[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]) ?? ""
+            let _ = s.input.paste(text)
+            .Redraw
+        },
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { s.up += 3 }
+            if kind == terminal.MOUSE_SCROLL_DOWN { s.up -= std.num.min(s.up, 3) }
+            .Redraw
+        },
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            key(h, mut s, code, mods, kind)
+        },
+        _ => .None,
+    }
+}
+
+fn key(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, mut s: Screen, code: u32, mods: u8, kind: u8) -> tui.Action {
+    let id: u64 = h.with_mutex({ mut st => if st.ask is .Some(a) { a.id } else { 0u64 } })
+    let what: str = h.with_mutex({ mut st => if st.ask is .Some(a) { a.kind.clone() } else { "" } })
+    let ctrl_c = mods == terminal.MOD_CTRL && code == 'c'
+    if ctrl_c && what == "chat" {
+        h.with_mutex({ mut st => st.ended = "nr was stopped." })
+        return .Quit
+    }
+    if code == terminal.KEY_ESCAPE || ctrl_c {
+        if what == "chat" { s.input.clear() } else { nrb.state.stop(h) }
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_UP { s.up += s.page; return .Redraw }
+    if code == terminal.KEY_PAGE_DOWN { s.up -= std.num.min(s.up, s.page); return .Redraw }
+    if what == "approve" {
+        if code == 'y' || code == 'n' || code == 'a' { let _ = nrb.state.answer(h, id, if code == 'y' { "y" } else if code == 'n' { "n" } else { "a" }) }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER && mods == 0 {
+        let text = s.input.text()
+        if id == 0 || (what == "chat" && text.trim().is_empty()) { return .None } // kept until nr is ready for it
+        if nrb.state.answer(h, id, text) {
+            if what == "chat" { s.past.push(text.clone()) }
+            s.at = s.past.len()
+            s.input.clear()
+            s.up = 0
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP && s.input.line_count() <= 1 && s.at > 0 { s.at -= 1; s.input.set_text(s.past[s.at].clone()); return .Redraw }
+    if code == terminal.KEY_DOWN && s.input.line_count() <= 1 && s.at < s.past.len() {
+        s.at += 1
+        s.input.set_text(if s.at < s.past.len() { s.past[s.at].clone() } else { "" })
+        return .Redraw
+    }
+    let _ = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+    .Redraw
+}

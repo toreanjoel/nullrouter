@@ -1,0 +1,62 @@
+/// A reply's markdown as HTML for the page. Everything the model wrote is
+/// escaped; only the tags made here are tags.
+namespace nrb.mark
+
+fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// `code` and **bold** in a line.
+fn line(s: str) -> str {
+    let out = ""
+    let parts = s.split("`")
+    for i in 0..parts.len() {
+        if i % 2 == 1 && i + 1 < parts.len() { out.push("<code>${escape(parts[i])}</code>"); continue }
+        if i % 2 == 1 { out.push("`") }
+        let bold = parts[i].split("**")
+        for k in 0..bold.len() {
+            if k % 2 == 1 && k + 1 < bold.len() { out.push("<strong>${escape(bold[k])}</strong>") } else { out.push("${if k % 2 == 1 { "**" } else { "" }}${escape(bold[k])}") }
+        }
+    }
+    out
+}
+
+pub fn html(text: str) -> str {
+    let out = ""
+    let open = "" // the list or paragraph being written
+    let code = false
+    for l in text.lines() {
+        if l.trim().starts_with("```") {
+            if !open.is_empty() { out.push("</$open>"); open = "" }
+            out.push(if code { "</code></pre>" } else { "<pre class=\"nr-code\"><code>" })
+            code = !code
+            continue
+        }
+        if code { out.push("${escape(l)}\n"); continue }
+        let t = l.trim()
+        let hashes: u64 = 0
+        while hashes < t.len() && t.byte(hashes) == '#' { hashes += 1 }
+        let item = t.starts_with("- ") || t.starts_with("* ")
+        let dot = t.find(". ") ?? 0
+        let n: Option<u64> = try std.num.parse_u64(t[0..dot])
+        let number = dot > 0 && dot < 4 && n.is_some()
+        let want = if t.is_empty() || (hashes > 0 && hashes < 7) { "" } else if item { "ul" } else if number { "ol" } else { "p" }
+        if want != open {
+            if !open.is_empty() { out.push("</$open>") }
+            if !want.is_empty() { out.push("<$want>") }
+            open = want.clone()
+        } else if open == "p" { out.push("<br>") }
+        if want == "p" { out.push(line(t)) }
+        if item { out.push("<li>${line(t[2..t.len()])}</li>") }
+        if number && !item { out.push("<li>${line(t[dot + 2..t.len()])}</li>") }
+        if want.is_empty() && !t.is_empty() { out.push("<h3>${line(t[hashes..t.len()].trim())}</h3>") }
+    }
+    if code { out.push("</code></pre>") }
+    if !open.is_empty() { out.push("</$open>") }
+    out
+}
+
+test "markdown, and nothing of the model's own HTML" {
+    assert html("Hi **you**, run `a<b`") == "<p>Hi <strong>you</strong>, run <code>a&lt;b</code></p>"
+    assert html("- a\n- b\n\n# T\n```\n<x>\n```") == "<ul><li>a</li><li>b</li></ul><h3>T</h3><pre class=\"nr-code\"><code>&lt;x&gt;\n</code></pre>"
+    assert !html("<script>alert(1)</script> **<img src=x>** `<i>`").contains("<s") || !html("<script>x").contains("<script")
+    assert html("1. a\n2. b") == "<ol><li>a</li><li>b</li></ol>"
+}

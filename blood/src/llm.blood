@@ -1,0 +1,295 @@
+/// One call to a model server that speaks the OpenAI chat API, over plain
+/// HTTP: it is on this network, or behind a VPN that is on.
+namespace nrb.llm
+
+@derive(std.Json) pub struct Call { id: str, name: str, args: str }
+@derive(std.Json) pub struct Msg { role: str, content: str, call_id: str = "", calls: Vec<Call> = [] }
+
+pub struct Server { url: str, key: str }
+
+/// lost: the connection, and not an answer.
+pub struct Fail { why: str, lost: bool = false }
+
+pub struct Reply { text: str = "", calls: Vec<Call> = [], used: u64 = 0, out: u64 = 0, ms: u64 = 0 }
+
+struct Url { host: str, port: u16, path: str }
+
+fn parse(url: str) -> Url fails { Fail } {
+    if url.starts_with("https://") { fail Fail { why: "https is not supported: use the server's address on your own network" } }
+    let rest = if url.starts_with("http://") { url[7..url.len()].clone() } else { url.clone() }
+    let cut = rest.find("/") ?? rest.len()
+    let at = rest[0..cut].clone()
+    let path = rest[cut..rest.len()].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let colon = at.find(":") ?? at.len()
+    let port: u16 = if colon < at.len() { std.num.parse_u16(at[colon + 1..at.len()]) catch { _ => fail Fail { why: "$url is not an address" } } } else { 80 }
+    if colon == 0 { fail Fail { why: "$url is not an address" } }
+    Url { host: at[0..colon].clone(), port, path }
+}
+
+/// This device, a home or office network, or a VPN. Anything else would send
+/// the chat over the internet for anyone to read.
+fn private_ip(ip: std.sys.Ipv4Addr) -> bool {
+    let o = std.sys.Ipv4Addr.octets(ip)
+    o[0] == 127 || o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] < 32) || (o[0] == 192 && o[1] == 168) || (o[0] == 100 && o[1] >= 64 && o[1] < 128) || (o[0] == 169 && o[1] == 254)
+}
+
+fn lookup(host: str) -> std.sys.Ipv4Addr needs { std.sys.Dns } fails { Fail } {
+    if host == "localhost" { return std.sys.Ipv4Addr.LOCALHOST }
+    let ip = std.sys.Ipv4Addr.parse(host) catch { _ => {
+        let all = std.sys.Dns.resolve(host) catch { _ => fail Fail { why: "no address found for $host", lost: true } }
+        let found: Option<std.sys.Ipv4Addr> = .None
+        for a in all { if found.is_none() { found = try std.sys.Ipv4Addr.parse(a) } }
+        let .Some(one) = found else { fail Fail { why: "no address found for $host", lost: true } }
+        one
+    } }
+    if !private_ip(ip) { fail Fail { why: "$host is on the internet, and this would go there unencrypted. Use a VPN and the server's address on it." } }
+    ip
+}
+
+/// A reply's bytes as they come, without the chunk marks around them.
+struct Wire { rx: std.bytes.Bytes, body: std.bytes.Bytes, status: u64 = 0, chunked: bool = false, left: u64 = 0, state: u8 = 0, size: Option<u64> = .None, done: bool = false }
+
+fn Wire.head(mut w: Wire) {
+    let text = std.bytes.to_str(w.rx.view_of()) ?? ""
+    let end = text.find("\r\n\r\n") ?? std.u64.MAX
+    if end == std.u64.MAX { return }
+    let head: str = text[0..end].clone()
+    for l in head.split("\r\n") {
+        let low = std.text.ascii_lower_str(l)
+        if low.starts_with("http/1.") && l.len() > 11 { w.status = std.num.parse_u64(l[9..12]) ?? 0 }
+        if low.starts_with("transfer-encoding:") && low.contains("chunked") { w.chunked = true }
+        if low.starts_with("content-length:") { w.size = .Some(std.num.parse_u64(low[15..low.len()].trim()) ?? 0) }
+    }
+    w.rx.consume(end + 4)
+}
+
+/// Moves what has come from rx to body.
+fn Wire.take(mut w: Wire) {
+    if w.status == 0 { w.head() }
+    if w.status == 0 { return }
+    if !w.chunked {
+        w.body.push_bytes(w.rx)
+        w.rx.clear()
+        if w.size is .Some(n) { if w.body.len() >= n { w.done = true } }
+        return
+    }
+    while !w.done && w.rx.len() > 0 {
+        if w.state == 1 {
+            let n = std.num.min(w.left, w.rx.len())
+            w.body.push_bytes(w.rx.view_range(0, n))
+            w.rx.consume(n)
+            w.left -= n
+            if w.left == 0 { w.state = 2 }
+        } else {
+            let nl = std.u64.MAX
+            for i in 0..w.rx.len() { if nl == std.u64.MAX && w.rx.view_of()[i] == '\n' { nl = i } }
+            if nl == std.u64.MAX { return }
+            let line = (w.rx.to_str_range(0, nl) ?? "").trim()
+            w.rx.consume(nl + 1)
+            if w.state == 2 { w.state = 0 } else {
+                let hex = line[0..line.find(";") ?? line.len()]
+                w.left = std.num.parse_u64_radix(hex, 16) ?? 0
+                w.state = 1
+                if w.left == 0 { w.done = true }
+            }
+        }
+    }
+}
+
+fn open(s: Server, method: str, path: str, body: str) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { Fail } {
+    let u = parse(s.url)?
+    let ip = lookup(u.host)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(ip, u.port), .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch {
+        std.sys.IoError { .. } => fail Fail { why: "no answer from ${u.host}:${u.port}. Is the model server running?", lost: true }
+    }
+    let head = "$method ${u.path}$path HTTP/1.1\r\nHost: ${u.host}:${u.port}\r\nUser-Agent: nr\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
+    if !s.key.is_empty() { head.push("Authorization: Bearer ${s.key}\r\n") }
+    head.push("\r\n")
+    head.push(body)
+    std.sys.Net.send(fd, head) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); fail Fail { why: "the connection was lost", lost: true } } }
+    fd
+}
+
+fn refused(w: Wire) -> Fail {
+    let text = w.body.to_str() ?? ""
+    let v = std.json.Value.parse(text) ?? .Null
+    let e = v.get("error") ?? .Null
+    let said = (e.get("message") ?? .Null).as_str() ?? e.as_str() ?? text[0..text.floor_char_boundary(std.num.min(text.len(), 300))].trim()
+    Fail { why: "the model server said ${w.status}: $said" }
+}
+
+fn get(s: Server, path: str) -> std.json.Value needs { std.sys.Net, std.sys.Dns } fails { Fail } {
+    let fd = open(s, "GET", path, "")?
+    defer std.sys.Net.close_quiet(move fd)
+    let w = Wire { rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+    while !w.done {
+        let n = std.sys.Net.recv_upto(fd, mut w.rx, 65536) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        w.take()
+    }
+    if w.status == 0 { fail Fail { why: "the connection was lost", lost: true } }
+    if w.status != 200 { fail refused(w) }
+    std.json.Value.parse(w.body.to_str() ?? "") ?? .Null
+}
+
+pub fn models(s: Server) -> Vec<str> needs { std.sys.Net, std.sys.Dns } fails { Fail } {
+    let v = get(s, "/models")?
+    let list = v.get("data") ?? .Null
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while list.at_view(i) is .Some(m) {
+        out.push((m.get("id") ?? .Null).as_str() ?? "")
+        i += 1
+    }
+    out
+}
+
+/// How much the model can keep in mind, when the server says so (llama.cpp
+/// does). 0: not known.
+pub fn window(s: Server) -> u64 needs { std.sys.Net, std.sys.Dns } {
+    let url = if s.url.ends_with("/v1") { s.url[0..s.url.len() - 3].clone() } else { s.url.clone() }
+    let v: Option<std.json.Value> = try get(Server { url, key: s.key.clone() }, "/props")
+    let p = v ?? .Null
+    ((p.get("default_generation_settings") ?? .Null).get("n_ctx") ?? .Null).as_u64() ?? 0
+}
+
+/// Whether the server's machine still takes connections. A server that is busy
+/// thinking does, even when it answers nothing else.
+pub fn there(s: Server) -> bool needs { std.sys.Net, std.sys.Dns } {
+    let u: Option<Url> = try parse(s.url)
+    let .Some(at) = u else { return false }
+    let ip: Option<std.sys.Ipv4Addr> = try lookup(at.host)
+    let .Some(a) = ip else { return false }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(a, at.port), .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+fn quote(s: str) -> str { std.json.encode(s) }
+
+fn request(model: str, msgs: Vec<Msg>, tools: str) -> str {
+    let o = "{\"model\":"
+    o.push(quote(model))
+    o.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[")
+    for i in 0..msgs.len() {
+        if i > 0 { o.push(",") }
+        let m = msgs.get_view(i) ?? continue
+        o.push("{\"role\":${quote(m.role)},\"content\":${quote(m.content)}")
+        if !m.call_id.is_empty() { o.push(",\"tool_call_id\":${quote(m.call_id)}") }
+        if m.calls.len() > 0 {
+            o.push(",\"tool_calls\":[")
+            for k in 0..m.calls.len() {
+                let c = m.calls.get_view(k) ?? continue
+                if k > 0 { o.push(",") }
+                o.push("{\"id\":${quote(c.id)},\"type\":\"function\",\"function\":{\"name\":${quote(c.name)},\"arguments\":${quote(c.args)}}}")
+            }
+            o.push("]")
+        }
+        o.push("}")
+    }
+    o.push("]")
+    if !tools.is_empty() { o.push(",\"tools\":$tools") }
+    o.push("}")
+    o
+}
+
+/// Reads one event into r. True once the model says it is finished.
+fn event(line: str, mut r: Reply, mut at: Vec<u64>, on_text: str -> ()) -> bool {
+    if !line.starts_with("data:") { return false }
+    let data = line[5..line.len()].trim()
+    if data == "[DONE]" { return true }
+    let v = std.json.Value.parse(data) ?? .Null
+    let u = v.get("usage") ?? .Null
+    if (u.get("prompt_tokens") ?? .Null).as_u64() is .Some(n) {
+        r.out = (u.get("completion_tokens") ?? .Null).as_u64() ?? 0
+        r.used = n + r.out
+    }
+    let c = (v.get("choices") ?? .Null).at(0) ?? .Null
+    let d = c.get("delta") ?? .Null
+    let t = (d.get("content") ?? .Null).as_str() ?? ""
+    if !t.is_empty() { r.text.push(t); on_text(t) }
+    let calls = d.get("tool_calls") ?? .Null
+    let i = 0
+    while calls.at_view(i) is .Some(p) {
+        let n = (p.get("index") ?? .Null).as_u64() ?? i
+        let f = p.get("function") ?? .Null
+        let k = at.len()
+        for j in 0..at.len() { if at[j] == n { k = j } }
+        if k == at.len() { at.push(n); r.calls.push(Call { id: "", name: "", args: "" }) }
+        if (p.get("id") ?? .Null).as_str() is .Some(id) { r.calls[k].id = id }
+        r.calls[k].name.push((f.get("name") ?? .Null).as_str() ?? "")
+        r.calls[k].args.push((f.get("arguments") ?? .Null).as_str() ?? "")
+        i += 1
+    }
+    (c.get("finish_reason") ?? .Null).as_str().is_some()
+}
+
+/// Sends the chat. on_text gets each piece of the answer as it comes, and an
+/// empty one whenever anything came. A reply
+/// that is cut off is an error, so that no half tool call ever runs.
+pub fn chat(s: Server, model: str, msgs: Vec<Msg>, tools: str, on_text: str -> ()) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Fail } {
+    let fd = open(s, "POST", "/chat/completions", request(model, msgs, tools))?
+    defer std.sys.Net.close_quiet(move fd)
+    let w = Wire { rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+    let r = Reply {}
+    let at: Vec<u64> = []
+    let finished = false
+    let first: u64 = 0
+    while !w.done {
+        let n = std.sys.Net.recv_upto(fd, mut w.rx, 65536) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        w.take()
+        on_text("")
+        if w.status != 200 { continue }
+        let from = 0
+        for i in 0..w.body.len() {
+            if w.body.view_of()[i] == '\n' {
+                if first == 0 { first = std.sys.Clock.now() }
+                if event(w.body.to_str_range(from, i) ?? "", mut r, mut at, on_text) { finished = true }
+                from = i + 1
+            }
+        }
+        w.body.consume(from)
+    }
+    if w.status == 0 { fail Fail { why: "the connection was lost", lost: true } }
+    if w.status != 200 { fail refused(w) }
+    if !finished { fail Fail { why: "the reply was cut off", lost: true } }
+    r.ms = (std.sys.Clock.now() - first) / 1_000_000
+    for i in 0..r.calls.len() { if r.calls[i].id.is_empty() { r.calls[i].id = "call_$i" } }
+    r
+}
+
+test "addresses" {
+    let u = parse("http://10.0.0.5:8080/v1/")?
+    assert u.host == "10.0.0.5" && u.port == 8080 && u.path == "/v1"
+    assert parse("box:11434/v1")?.port == 11434
+    let bad: Option<Url> = try parse("https://a/v1")
+    assert bad.is_none()
+    assert private_ip(std.sys.Ipv4Addr.parse("192.168.1.9")?) && !private_ip(std.sys.Ipv4Addr.parse("8.8.8.8")?)
+}
+
+test "chunks are taken apart wherever the network cuts them" {
+    let whole = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n7;x=y\r\n, world\r\n0\r\n\r\n"
+    for size in 1..=20 {
+        let w = Wire { rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+        let at = 0
+        while at < whole.len() {
+            let to = std.num.min(at + size, whole.len())
+            w.rx.push_str(whole[at..to])
+            w.take()
+            at = to
+        }
+        assert w.done && (w.body.to_str() ?? "") == "hello, world"
+    }
+}
+
+test "a tool call comes in pieces" {
+    let r = Reply {}
+    let at: Vec<u64> = []
+    let one = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"run","arguments":"{\"com"}}]}}]}"#
+    let two = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mand\":1}"}}]},"finish_reason":null}]}"#
+    assert !event(one, mut r, mut at, { _ => () }) && !event(two, mut r, mut at, { _ => () })
+    assert r.calls.len() == 1 && r.calls[0].args == "{\"command\":1}"
+    assert event("data: [DONE]", mut r, mut at, { _ => () })
+}

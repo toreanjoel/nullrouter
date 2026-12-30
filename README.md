@@ -14,6 +14,9 @@
   <img src="docs/images/demo.gif" width="820" alt="nr asks for the tunnel password, writes a file after a yes, runs it after another, and answers">
 </p>
 
+> **This branch is a test of NullRouter in Blood.** That code is in [blood/](blood/).
+> Everything else here is the Rust version, the same as on `main`.
+
 # How it works
 
 <p align="center">

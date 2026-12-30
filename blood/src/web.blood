@@ -1,0 +1,179 @@
+/// The chat in a browser, on this device only. Whoever has a key to the page
+/// can run commands through nr, so it listens on loopback alone, and the link
+/// works once: it carries a code that the page trades for a key it keeps.
+namespace nrb.web
+
+const PORT: u16 = 7118
+const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+
+fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(18)?) }
+
+/// Compares without telling by its time how much was right.
+fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let d: u8 = 0
+    for i in 0..a.len() { d = d | (a.byte(i) ^ b.byte(i)) }
+    d == 0
+}
+
+fn head(status: u64, kind: str, size: Option<u64>) -> str {
+    let length = if size is .Some(n) { "Content-Length: $n\r\n" } else { "" }
+    "HTTP/1.1 $status ${if status == 200 { "OK" } else { "No" }}\r\nContent-Type: $kind\r\n${length}Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: $POLICY\r\n\r\n"
+}
+
+fn send(c: std.os.Fd, status: u64, kind: str, body: [u8]) needs { std.sys.Net } {
+    std.sys.Net.send(c, head(status, kind, .Some(body.len()))) ?? return
+    std.sys.Net.send(c, body) ?? ()
+}
+
+struct Req { method: str, path: str, head: str, body: str }
+
+fn Req.field(q: Req, name: str) -> str {
+    for l in q.head.split("\r\n") {
+        let at = l.find(":") ?? continue
+        let key: str = l[0..at].clone()
+        let v: str = l[at + 1..l.len()].clone()
+        if std.text.ascii_lower_str(key) == name { return v.trim() }
+    }
+    ""
+}
+
+fn read(c: std.os.Fd) -> Option<Req> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let end = std.u64.MAX
+    while end == std.u64.MAX {
+        if rx.len() > 32768 { return .None }
+        if (std.sys.Net.recv_upto(c, mut rx, 16384) ?? 0) == 0 { return .None }
+        for i in 3..rx.len() { if end == std.u64.MAX && rx.view_of()[i] == '\n' && rx.view_of()[i - 1] == '\r' && rx.view_of()[i - 2] == '\n' { end = i + 1 } }
+    }
+    let top = rx.to_str_range(0, end) ?? return .None
+    let first = top.split("\r\n")[0].split(" ")
+    if first.len() < 2 { return .None }
+    let q = Req { method: first[0].clone(), path: first[1].clone(), head: top.clone(), body: "" }
+    let size = std.num.parse_u64(q.field("content-length")) ?? 0
+    if size > 4_194_304 { return .None }
+    while rx.len() < end + size { if (std.sys.Net.recv_upto(c, mut rx, 65536) ?? 0) == 0 { return .None } }
+    q.body = rx.to_str_range(end, end + size) ?? return .None
+    .Some(move q)
+}
+
+fn now(s: nrb.state.State, kind: str) -> str {
+    let ask = if s.ask is .Some(a) { std.json.encode(a) } else { "null" }
+    let live = if s.live.is_empty() { "" } else { nrb.mark.html(s.live) }
+    let more = if kind == "all" { ",\"entries\":${std.json.encode(s.entries)}" } else { "" }
+    "{\"type\":\"$kind\",\"live\":${std.json.encode(live)},\"ask\":$ask,\"status\":${std.json.encode(s.status)},\"ended\":${std.json.encode(s.ended)}$more}\n"
+}
+
+/// Streams the chat: all of it first, then what changes, a line each. An
+/// empty line now and then shows the page that nr is still there.
+fn events(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, c: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks } {
+    std.sys.Net.send(c, head(200, "application/x-ndjson", .None)) ?? return
+    let rev = std.u64.MAX
+    let seen: u64 = 0
+    let last = ""
+    let quiet: u64 = 0
+    while true {
+        let out = h.with_mutex({ mut s =>
+            let out = ""
+            if s.rev != rev {
+                rev = s.rev
+                out = now(s, "all")
+                last = now(s, "now")
+            } else {
+                for i in seen..s.entries.len() { out.push("{\"type\":\"entry\",\"at\":$i,\"entry\":${std.json.encode(s.entries[i])}}\n") }
+                let n = now(s, "now")
+                if n != last { out.push(n); last = n.clone() }
+            }
+            seen = s.entries.len()
+            out
+        })
+        quiet += 1
+        if out.is_empty() && quiet > 40 { out = "\n" }
+        if !out.is_empty() {
+            quiet = 0
+            std.sys.Net.send(c, out) ?? return
+        }
+        std.tasks.sleep(std.time.millis(100)) ?? return
+    }
+}
+
+fn serve(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, safe: nrb.safe.Safe, port: u16, move c: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move c)
+    let got: Option<Req> = with_timeout(std.time.millis(10000)) { read(c) } catch { _ => return }
+    let .Some(q) = got else { return }
+    // A site whose name was pointed at 127.0.0.1, or a page elsewhere posting
+    // here, is turned away.
+    let host = q.field("host")
+    let from = q.field("origin")
+    if !(host == "127.0.0.1:$port" || host == "localhost:$port") || !(from.is_empty() || from == "http://127.0.0.1:$port" || from == "http://localhost:$port") { return send(c, 403, "text/plain", "wrong host") }
+    if q.method == "GET" {
+        match q.path {
+            "/" => return send(c, 200, "text/html; charset=utf-8\r\nContent-Encoding: gzip", nrb.page.HTML),
+            "/page.css" => return send(c, 200, "text/css; charset=utf-8\r\nContent-Encoding: gzip", nrb.page.CSS),
+            "/page.js" => return send(c, 200, "text/javascript; charset=utf-8\r\nContent-Encoding: gzip", nrb.page.JS),
+            _ => (),
+        }
+    }
+    let v = std.json.Value.parse(q.body) ?? .Null
+    if q.method == "POST" && q.path == "/login" {
+        let code = (v.get("code") ?? .Null).as_str() ?? ""
+        let key = secret() ?? return
+        let next = secret() ?? return
+        let ok = h.with_mutex({ mut s =>
+            let ok = same(code, s.code)
+            if ok { s.keys.push(key.clone()); s.code = next.clone(); s.link = "http://127.0.0.1:$port/#$next" }
+            ok
+        })
+        return if ok { send(c, 200, "application/json", "{\"key\":\"$key\"}") } else { send(c, 403, "text/plain", "that link was already used, or is from an earlier start") }
+    }
+    let auth = q.field("authorization")
+    let known = h.with_mutex({ mut s =>
+        let ok = false
+        for k in s.keys { if same(auth, "Bearer $k") { ok = true } }
+        ok
+    })
+    if !known { return send(c, 401, "text/plain", "not signed in") }
+    match (q.method, q.path) {
+        ("GET", "/events") => events(h, c),
+        ("GET", "/chats") => {
+            let folder = h.with_mutex({ mut s => s.status.folder.clone() })
+            let out = "["
+            for x in nrb.chat.saved(safe, folder) {
+                if out.len() > 1 { out.push(",") }
+                out.push("{\"id\":${std.json.encode(x.id)},\"title\":${std.json.encode(x.title)},\"when\":${std.json.encode(x.when)}}")
+            }
+            send(c, 200, "application/json", "$out]")
+        },
+        ("POST", "/answer") => {
+            if (v.get("images") ?? .Null).at_view(0).is_some() { return send(c, 400, "text/plain", "images are not in this edition yet") }
+            let id = (v.get("id") ?? .Null).as_u64() ?? 0
+            if nrb.state.answer(h, id, (v.get("text") ?? .Null).as_str() ?? "") { send(c, 200, "application/json", "true") } else { send(c, 409, "text/plain", "nr is no longer waiting for that") }
+        },
+        ("POST", "/stop") => { nrb.state.stop(h); send(c, 200, "application/json", "true") },
+        _ => send(c, 404, "text/plain", "nothing here"),
+    }
+}
+
+/// Waits until the page is wanted, then serves it until nr ends.
+pub fn run(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, safe: nrb.safe.Safe, show: bool) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    while !h.with_mutex({ mut s => s.link == "wanted" }) { std.tasks.sleep(std.time.millis(50)) ?? return }
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), .{}) catch { std.sys.IoError { .. } => std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{}) catch { std.sys.IoError { kind, .. } => {
+        nrb.state.say(h, "error: the page: $kind")
+        return
+    } } }
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l) ?? PORT
+    let code = secret() ?? return
+    let link = "http://127.0.0.1:$port/#$code"
+    h.with_mutex({ mut s => s.code = code.clone(); s.link = link.clone() })
+    if show { nrb.state.say(h, "nr is at $link  Open that link on this device.") }
+    // An open page keeps one of them; the rest answer.
+    std.tasks.for_n_unordered(16, 16, { _ => answers(h, safe, port, l) })
+}
+
+fn answers(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, safe: nrb.safe.Safe, port: u16, l: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    while true {
+        let c = std.sys.Net.accept(l) catch { std.sys.IoError { .. } => return }
+        serve(h, safe, port, move c)
+    }
+}

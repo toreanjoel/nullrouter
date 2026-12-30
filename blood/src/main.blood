@@ -1,0 +1,179 @@
+namespace nrb.main
+
+const USAGE: str = "nr-blood: chat with your own model, and let it work in a folder
+
+  nr-blood          in this terminal
+  nr-blood -web     and in the browser
+  nr-blood -setup   set the model server again
+
+What it saves is next to it, locked with a password; NR_HOME puts it elsewhere.
+"
+
+fn out(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? () }
+
+/// A line from the person. None: there is no more.
+fn line(question: str) -> Option<str> needs { std.sys.Stdio } {
+    out(question)
+    let b = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in_max(mut b, 1) ?? 0
+        if n == 0 { return .None }
+        if b.view_of()[b.len() - 1] == '\n' { break }
+    }
+    let s = b.to_str() ?? return .None
+    .Some(s.trim())
+}
+
+fn password(question: str) -> Option<str> needs { std.sys.Stdio, std.sys.Tty } {
+    let b = std.sys.Tty.prompt_no_echo(question, 1024) catch { std.sys.IoError { .. } => return .None }
+    let s = b.to_str() ?? return .None
+    .Some(s.trim())
+}
+
+fn unlock(dir: str) -> Option<nrb.safe.Safe> needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random } {
+    if nrb.safe.exists(dir) {
+        for _ in 0..3u64 {
+            let pass = password("Password: ") ?? return .None
+            let s: Option<nrb.safe.Safe> = try nrb.safe.open(dir, pass)
+            if s.is_some() { return s }
+            out("That does not open it.\n")
+        }
+        return .None
+    }
+    out("Choose a password. It locks the settings and chats saved here, and can't be\nrecovered. The files you work on are not locked.\n")
+    while true {
+        let a = password("Password: ") ?? return .None
+        if a.len() < 8 { out("At least 8 characters.\n"); continue }
+        if (password("Again: ") ?? return .None) != a { out("Those two are not the same.\n"); continue }
+        return .Some(nrb.safe.create(dir, a) catch {
+            nrb.safe.Bad { why } => { out("error: $why\n"); return .None },
+            std.sys.IoError { kind, .. } => { out("error: can't save in $dir: $kind\n"); return .None },
+        })
+    }
+    .None
+}
+
+fn setup() -> Option<nrb.chat.Settings> needs { std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Dns } {
+    while true {
+        let said = line("Model server [http://localhost:8080/v1]: ") ?? return .None
+        let url = if said.is_empty() { "http://localhost:8080/v1" } else { said }
+        let key = password("Its key, if it has one: ") ?? return .None
+        let server = nrb.llm.Server { url: url.clone(), key: key.clone() }
+        let all = nrb.llm.models(server) catch { nrb.llm.Fail { why, .. } => { out("error: $why\n"); continue } }
+        if all.len() == 0 { out("error: that server has no models\n"); continue }
+        let n: u64 = 1
+        if all.len() > 1 {
+            for i in 0..all.len() { out("  ${i + 1}) ${all[i]}\n") }
+            n = std.num.parse_u64(line("Model [1]: ") ?? return .None) ?? 1
+            if n < 1 || n > all.len() { n = 1 }
+        }
+        return .Some(nrb.chat.Settings { url, key, model: all[n - 1].clone(), window: nrb.llm.window(server) })
+    }
+    .None
+}
+
+/// Tells the terminal when there is something new to draw.
+fn watch(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, inbox: std.sync.Channel<nrb.screen.Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    let last = ""
+    while true {
+        let ended = h.with_mutex({ mut s => !s.ended.is_empty() })
+        let now = h.with_mutex({ mut s =>
+            let st = s.status.clone()
+            let ask: u64 = if s.ask is .Some(a) { a.id } else { 0u64 }
+            "${s.entries.len()} ${s.live.len()} $ask ${s.rev} ${st.used} ${st.model} ${st.folder}"
+        })
+        if ended || now != last {
+            last = now
+            if !(std.sync.Channel.send(inbox, if ended { nrb.screen.Msg.Quit } else { nrb.screen.Msg.Look }) is .Ok(_)) { return }
+            let _ = terminal.Waker.wake(waker)
+            if ended { return }
+        }
+        std.tasks.sleep(std.time.millis(50)) ?? return
+    }
+}
+
+/// Opens the link once the page is there.
+fn browser(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>) needs { std.tasks.Tasks, std.sys.Process } {
+    let link = ""
+    while !link.starts_with("http") {
+        std.tasks.sleep(std.time.millis(50)) ?? return
+        link = h.with_mutex({ mut s => s.link.clone() })
+    }
+    let os = std.os.target_os()
+    let cmd: Vec<str> = if os == 2u8 { ["rundll32", "url.dll,FileProtocolHandler", link] } else if os == 1u8 { ["open", link] } else { ["xdg-open", link] }
+    let c = std.sys.command(cmd[0])
+    for i in 1..cmd.len() { std.sys.arg(mut c, cmd[i]) }
+    let _: Option<std.sys.Output> = try std.sys.Process.run_status(std.sys.Command { stdout: .Null, stderr: .Null, ..c })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let web = false
+        let again = false
+        let i: u64 = 0
+        while std.sys.Env.arg(i) is .Some(a) {
+            match a {
+                "-web" => web = true,
+                "-setup" => again = true,
+                _ => { out(USAGE); return if a == "-h" || a == "-help" || a == "--help" { 0 } else { 2 } },
+            }
+            i += 1
+        }
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { out("nr-blood works in a terminal.\n"); return 2 }
+        std.sys.Process.ignore_sigpipe()
+        let me = std.sys.Process.self_path() ?? ""
+        let dir = std.sys.Env.var_non_empty("NR_HOME") ?? (std.path.parent(me) ?? ".")
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        dir = std.sys.Fs.resolve(dir) ?? dir
+        let safe = unlock(dir) ?? return 1
+        let kept: Option<str> = try nrb.safe.read(safe, nrb.work.SETTINGS)
+        let old: Option<nrb.chat.Settings> = try std.json.decode<nrb.chat.Settings>(kept ?? "")
+        let set = if old is .Some(s) { s.clone() } else { nrb.chat.Settings { url: "", key: "", model: "", window: 0 } }
+        if set.url.is_empty() || again {
+            let folder = set.folder.clone()
+            set = setup() ?? return 1
+            set.folder = folder
+        }
+        if set.folder.is_empty() || set.folder == "work" || !(std.sys.Fs.exists(set.folder) ?? false) {
+            let own = std.path.join(dir, "work")
+            std.sys.Fs.make_dir_all(own) ?? ()
+            set.folder = std.sys.Fs.resolve(own) ?? own
+        }
+        let saved: Option<()> = try nrb.safe.write(safe, nrb.work.SETTINGS, std.json.encode(nrb.chat.Settings { folder: nrb.chat.named(safe, set.folder), ..set.clone() }))
+        if saved.is_none() { out("error: can't save in $dir\n"); return 1 }
+
+        let h = nrb.state.new()
+        defer std.sync.Shared.release_mutex(move h)
+        if web { h.with_mutex({ mut s => s.link = "wanted" }) }
+        let config = tui.RunConfig { title: "nr" }
+        let rt = tui.Runtime.new<nrb.screen.Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<nrb.screen.Msg>(16)
+        defer std.sync.Channel.release(move inbox)
+        let screen = nrb.screen.Screen.new()
+        let shell = nrb.tools.shell()
+        let show = std.sys.Env.var_non_empty("NR_NO_BROWSER").is_none()
+        let status = scope {
+            let a = fork { nrb.work.run(h, set, safe, shell) }
+            let b = fork { nrb.web.run(h, safe, true) }
+            let c = fork { watch(h, inbox, waker) }
+            let d = fork { if show { browser(h) } }
+            let status = tui.run(
+                mut rt, mut screen, config, wake, inbox,
+                { mut s, mut v => nrb.screen.draw(h, mut s, mut v) },
+                { mut _s, move msg => match msg { .Look => .Redraw, .Quit => .Quit } },
+                { mut s, ev, raw => nrb.screen.on(h, mut s, ev, raw) },
+            )
+            h.with_mutex({ mut s => if s.ended.is_empty() { s.ended = "nr was stopped." } })
+            std.sync.Channel.close(inbox)
+            std.tasks.Task.cancel(move b)
+            std.tasks.Task.cancel(move c)
+            std.tasks.Task.cancel(move d)
+            std.tasks.Task.join_ok(move a) // it saves the chat first
+            status
+        }
+        if status == 0 { 0 } else { 1 }
+    }
+}

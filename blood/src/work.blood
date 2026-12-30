@@ -1,0 +1,134 @@
+/// Waits for messages and commands, from the terminal or the page.
+namespace nrb.work
+
+pub const SETTINGS: str = "nr-blood.json"
+
+const HELP: str = "/new            start another chat
+/resume         go back to an earlier chat
+/model          switch model
+/folder <path>  work in another folder
+/web            open this chat in the browser too
+/quit           stop
+esc stops what nr is doing; edits and commands ask first"
+
+/// A model's name as it is shown: some servers name the whole path of a file.
+fn short(model: str) -> str {
+    let name = std.path.file_name(model.replace("\\", "/")) ?? model.clone()
+    if name.ends_with(".gguf") { name[0..name.len() - 5].clone() } else { name }
+}
+
+test "a model's name is short" {
+    assert short("/a/b/qwen3-4b.gguf") == "qwen3-4b" && short("C:\\m\\x.gguf") == "x" && short("org/llama") == "llama" && short("tiny") == "tiny"
+}
+
+fn show(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, s: nrb.chat.Session) {
+    h.with_mutex({ mut st =>
+        st.status.folder = s.set.folder.clone()
+        st.status.model = short(s.set.model)
+        st.status.window = s.set.window
+        st.status.title = nrb.chat.title(s.msgs)
+    })
+}
+
+fn keep(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, s: nrb.chat.Session) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let ok: Option<()> = try nrb.safe.write(s.safe, SETTINGS, std.json.encode(nrb.chat.Settings { folder: nrb.chat.named(s.safe, s.set.folder), ..s.set.clone() }))
+    if ok.is_none() { nrb.state.say(h, "error: the settings could not be saved") }
+}
+
+fn fresh(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, mut s: nrb.chat.Session, id: str, move msgs: Vec<nrb.llm.Msg>) needs { std.sys.Clock } {
+    s.id = id.clone()
+    s.msgs = msgs
+    h.with_mutex({ mut st =>
+        st.entries = []
+        st.rev += 1
+        st.status.used = 0
+        st.status.speed = 0
+    })
+    for m in s.msgs {
+        if m.role == "user" { nrb.state.add(h, nrb.state.Entry { kind: "user", text: m.content.clone() }) }
+        if m.role == "assistant" {
+            if !m.content.trim().is_empty() { nrb.state.add(h, nrb.state.Entry { kind: "reply", text: m.content.clone(), html: nrb.mark.html(m.content) }) }
+            for c in m.calls { nrb.state.say(h, "  · ${c.name}") }
+        }
+    }
+}
+
+fn choose(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, what: str, options: Vec<str>) -> Option<u64> needs { std.sys.Clock } {
+    let said = nrb.state.ask(h, "choose", what, "", options) ?? return .None
+    let n = std.num.parse_u64(said.trim()) ?? 0
+    if n >= 1 && n <= options.len() { return .Some(n - 1) }
+    for i in 0..options.len() { if options[i] == said { return .Some(i) } }
+    nrb.state.say(h, "nr: there is no $said")
+    .None
+}
+
+fn command(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, mut s: nrb.chat.Session, text: str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let cut = text.find(" ") ?? text.len()
+    let name: str = text[0..cut].clone()
+    let rest: str = text[cut..text.len()].clone()
+    let what: str = rest.trim()
+    match name {
+        "/help" => nrb.state.say(h, HELP),
+        "/new" | "/clear" => fresh(h, mut s, nrb.chat.new_id(), []),
+        "/web" => h.with_mutex({ mut st => if st.link.is_empty() { st.link = "wanted" } else { let link = st.link.clone(); st.entries.push(nrb.state.Entry { kind: "line", text: "nr is at $link" }) } }),
+        "/quit" | "/exit" => h.with_mutex({ mut st => st.ended = "nr was stopped." }),
+        "/resume" => {
+            let id = what.clone()
+            if id.is_empty() {
+                let all = nrb.chat.saved(s.safe, s.set.folder)
+                if all.len() == 0 { return nrb.state.say(h, "nr: no earlier chats in this folder") }
+                let names: Vec<str> = []
+                for c in all { names.push("${c.title}  (${c.when[0..10]})") }
+                let n = choose(h, "which chat", names) ?? return
+                id = all[n].id.clone()
+            }
+            let msgs = nrb.chat.load(s.safe, id) ?? return nrb.state.say(h, "error: that chat can't be read")
+            fresh(h, mut s, id, move msgs)
+        },
+        "/model" => {
+            let server = nrb.llm.Server { url: s.set.url.clone(), key: s.set.key.clone() }
+            let model = what.clone()
+            if model.is_empty() {
+                let all = nrb.llm.models(server) catch { nrb.llm.Fail { why, .. } => return nrb.state.say(h, "error: $why") }
+                if all.len() == 0 { return nrb.state.say(h, "error: the server has no models") }
+                model = all[choose(h, "which model", all) ?? return].clone()
+            }
+            s.set.model = model.clone()
+            s.set.window = nrb.llm.window(server)
+            keep(h, s)
+            nrb.state.say(h, "nr: now with $model")
+        },
+        "/folder" => {
+            let to = if what.is_empty() { nrb.state.ask(h, "text", "Which folder", "", []) ?? return } else { what.clone() }
+            let full = std.path.normalize(if std.path.is_abs(to) { to.clone() } else { std.path.join(s.set.folder, to) })
+            let real = std.sys.Fs.resolve(full) ?? full
+            let there: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(real)
+            if there.is_none() { return nrb.state.say(h, "error: there is no folder $to") }
+            s.set.folder = real
+            keep(h, s)
+            fresh(h, mut s, nrb.chat.new_id(), [])
+            nrb.state.say(h, "nr: now in ${s.set.folder}")
+        },
+        _ => nrb.state.say(h, "nr: there is no $name. /help lists what there is."),
+    }
+}
+
+pub fn run(h: std.sync.Shared<std.sync.Mutex<nrb.state.State>>, set: nrb.chat.Settings, safe: nrb.safe.Safe, shell: std.sys.Command) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let s = nrb.chat.Session { set: set.clone(), safe: safe.clone(), id: nrb.chat.new_id(), shell: shell.clone() }
+    let checked = false
+    while true {
+        show(h, s)
+        h.with_mutex({ mut st => st.stop = false })
+        let got = nrb.state.ask(h, "chat", "", "", []) ?? return
+        let text: str = got.trim()
+        if text.is_empty() { continue }
+        if text.starts_with("/") { command(h, mut s, text); continue }
+        nrb.state.add(h, nrb.state.Entry { kind: "user", text: text.clone() })
+        nrb.chat.turn(h, mut s, text) catch { nrb.chat.Stop { why } => nrb.state.say(h, if why == "stopped" { "nr: stopped" } else { "error: $why" }) }
+        if s.worked && !checked { // the server may have been started with another size since
+            checked = true
+            let n = nrb.llm.window(nrb.llm.Server { url: s.set.url.clone(), key: s.set.key.clone() })
+            if n > 0 { s.set.window = n }
+        }
+    }
+}
